@@ -36,7 +36,7 @@ MID_SCORE = 60         # 60~69：较相关，辅助展示；<60 丢弃
 W_TOPIC, W_REGION, W_TYPE, W_TIME = 40, 25, 20, 15
 # 语义向量召回
 SEMANTIC_TOPN = 60        # 每次语义召回的 TopN（与关键词候选求并集）
-SEMANTIC_MIN_SIM = 0.30   # 语义召回最低余弦相似度，低于此不并入
+SEMANTIC_MIN_SIM = 0.32   # 语义召回最低余弦相似度
 CANDIDATE_LIMIT = 200  # 召回池上限（DB 粗筛）—— 扩大召回范围
 SCORE_CAP = 100        # 默认送 LLM 打分的候选上限 —— 扩大 LLM 打分范围
 MIN_CANDIDATES = 40    # 单层召回不足此数则继续放宽并累积合并（避免首层非空即停导致召回过少）
@@ -75,6 +75,87 @@ def _detect_region_group(query: str) -> Optional[Tuple[str, List[str]]]:
     return None
 
 
+# 城市 → {code: 4 位国标前缀, near: 相邻地级市 4 位前缀}
+# 用于「X周边 / X附近 / X周围」这类邻接查询：把"周边"落成邻市集合，
+# 核心城市本身降权（用户要的是周边，不是核心市）。
+# 目前覆盖广东 21 地级市 + 主要城市；未收录的城市不识别，回退原地区逻辑，避免错判。
+CITY_NEIGHBORS: Dict[str, Dict[str, Any]] = {
+    # ---- 广东 ----
+    "广州": {"code": "4401", "near": ["4406", "4419", "4413", "4418", "4402", "4420", "4407"]},
+    "深圳": {"code": "4403", "near": ["4419", "4413", "8100"]},
+    "珠海": {"code": "4404", "near": ["4420", "4407", "8200"]},
+    "汕头": {"code": "4405", "near": ["4451", "4452"]},
+    "佛山": {"code": "4406", "near": ["4401", "4420", "4407", "4412", "4418"]},
+    "韶关": {"code": "4402", "near": ["4401", "4418", "4416"]},
+    "湛江": {"code": "4408", "near": ["4409"]},
+    "肇庆": {"code": "4412", "near": ["4406", "4453", "4418"]},
+    "江门": {"code": "4407", "near": ["4406", "4420", "4404", "4417", "4453"]},
+    "茂名": {"code": "4409", "near": ["4417", "4408", "4453"]},
+    "惠州": {"code": "4413", "near": ["4419", "4403", "4401", "4416", "4415"]},
+    "梅州": {"code": "4414", "near": ["4451", "4452", "4416"]},
+    "汕尾": {"code": "4415", "near": ["4452", "4413", "4416"]},
+    "河源": {"code": "4416", "near": ["4413", "4414", "4402"]},
+    "阳江": {"code": "4417", "near": ["4407", "4409", "4453"]},
+    "清远": {"code": "4418", "near": ["4401", "4406", "4412", "4402"]},
+    "东莞": {"code": "4419", "near": ["4401", "4403", "4413"]},
+    "中山": {"code": "4420", "near": ["4401", "4406", "4404", "4407"]},
+    "潮州": {"code": "4451", "near": ["4405", "4452", "4414"]},
+    "揭阳": {"code": "4452", "near": ["4405", "4451", "4415", "4414"]},
+    "云浮": {"code": "4453", "near": ["4412", "4407", "4417", "4409"]},
+    # ---- 其他主要城市 ----
+    "北京": {"code": "1101", "near": ["1310", "1201", "1306"]},   # 廊坊 天津 保定
+    "上海": {"code": "3101", "near": ["3205", "3304", "3206"]},   # 苏州 嘉兴 南通
+    "杭州": {"code": "3301", "near": ["3306", "3304", "3305"]},   # 绍兴 嘉兴 湖州
+    "南京": {"code": "3201", "near": ["3204", "3203", "3210"]},   # 常州 徐州 扬州
+    "成都": {"code": "5101", "near": ["5106", "5114", "5120"]},   # 德阳 眉山 资阳
+    "武汉": {"code": "4201", "near": ["4209", "4211", "4207"]},   # 孝感 黄冈 鄂州
+    "西安": {"code": "6101", "near": ["6104", "6105"]},           # 咸阳 渭南
+    "天津": {"code": "1201", "near": ["1101", "1310"]},
+    "苏州": {"code": "3205", "near": ["3101", "3202", "3206"]},   # 上海 无锡 南通
+}
+
+# 「周边/附近/周围」等邻接语义词
+_SURROUND_RE = re.compile(
+    r"([\u4e00-\u9fa5]{2,4}?)(?:周边城市|周围城市|附近城市|周边地区|周边|周围|附近|邻近|一带)")
+
+# 需要从关键词里剔除的邻接噪声词
+_SURROUND_NOISE = {
+    "周边", "周围", "附近", "邻近", "一带", "周边城市", "周围城市", "附近城市",
+    "周边地区", "几座城市", "几座", "城市", "的地方",
+}
+
+
+def _detect_surrounding(query: str) -> Optional[Tuple[str, str, List[str]]]:
+    """识别「X周边/附近/周围」，返回 (核心城市, 核心4位码, 邻市4位前缀列表)。
+    未收录的城市或没命中返回 None（回退原地区逻辑，不强判）。"""
+    q = query or ""
+    for m in _SURROUND_RE.finditer(q):
+        raw = m.group(1).replace("市", "")
+        raw = re.sub(r"[的等之]+$", "", raw).strip()   # 去掉"东莞市的"这类尾缀
+        if not raw:
+            continue
+        # 精确或后缀命中城市名（如"东莞市"→"东莞"、"广东东莞"→"东莞"）
+        city = raw if raw in CITY_NEIGHBORS else next(
+            (c for c in CITY_NEIGHBORS if raw.endswith(c)), None)
+        if city:
+            info = CITY_NEIGHBORS[city]
+            return city, info["code"], list(info["near"])
+    return None
+
+
+def _strip_surround_words(cond: Dict[str, Any], core_city: str) -> Dict[str, Any]:
+    """邻接查询下清洗关键词：剔除「周边/附近」等噪声词和核心城市名，
+    避免核心城市名把本市公告的 topic 刷高、盖过真正的邻市结果。
+    注意 keywords 兜底：若剔除后为空则至少保留非噪声词（甚至原词），避免召回退化成纯最新。"""
+    for key in ("keywords", "synonyms"):
+        orig = [str(w).strip() for w in (cond.get(key) or []) if str(w).strip()]
+        kept = [w for w in orig if w not in _SURROUND_NOISE and w != core_city]
+        if key == "keywords" and not kept:
+            kept = [w for w in orig if w not in _SURROUND_NOISE] or orig
+        cond[key] = kept
+    return cond
+
+
 # ---------------------------------------------------------------- #
 #  1. 大白话 → 结构化检索条件
 # ---------------------------------------------------------------- #
@@ -94,20 +175,68 @@ TRANSLATE_PROMPT = """你是标讯（招投标公告）检索系统的查询转�
 - procure_type: 招采类型（公开招标/邀请招标/竞争性谈判/单一来源等），没提则 null
 - customer_group: 客群（政务/国企/民企），没提则 null
 - budget_min / budget_max: 数字，单位万元。用户提到预算时提取（"预算100万以内"→ budget_max=100；"300万以上"→ budget_min=300；"50~200万"→ 两个都给），没提则 null
+- exclude_keywords: string[]，用户明确要排除/不要的内容（"不要培训类"→["培训"]；"排除物业"→["物业"]；"不含劳务派遣"→["劳务派遣"]），没提则 []
+- weights: 对象，按用户意图判断四个维度的相对重要度（整数，四项之和必须=100）：
+  · topic（主题）默认最重要，一般 40~60
+  · region（地区）：用户强调地区范围/地名时提高（如"只看广东""华南的"），否则 20~30
+  · type（公告类型）：用户强调"只要中标/只要招标"时提高，否则 10~20
+  · time（时间）：用户强调"最近一周/本月/刚发布"时提高，否则 10~15
+  默认基准 {"topic":45,"region":25,"type":15,"time":15}，按用户实际侧重调整，四项合计=100
 
 硬性要求：
 1. 用户话里提到的地区、时间范围、公告类型、预算，必须逐一提取到对应字段，一个都不能漏
 2. 提到"最近/近 N 天/本月"等相对时间必须换算成具体日期
 3. keywords 必须覆盖检索主题核心名词（如"学校""医院"），不得用"项目""招标"这类泛词顶替
+4. weights 四维之和必须等于 100
 
 只输出 JSON，不要任何其他文字。示例输出：
-{"keywords":["学校","消防设施改造"],"synonyms":["中小学","幼儿园"],"region_code":"340100","region_name":"合肥","date_from":"2026-10-24","date_to":null,"notice_type":"中标公告","procure_type":null,"customer_group":null,"budget_min":null,"budget_max":null}
+{"keywords":["学校","消防设施改造"],"synonyms":["中小学","幼儿园"],"region_code":"340100","region_name":"合肥","date_from":"2026-10-24","date_to":null,"notice_type":"中标公告","procure_type":null,"customer_group":null,"budget_min":null,"budget_max":null,"exclude_keywords":[],"weights":{"topic":45,"region":25,"type":15,"time":15}}
 """
 
 
 def _today() -> str:
     from datetime import datetime
     return datetime.now().strftime("%Y-%m-%d")
+
+
+def get_now_info() -> Dict[str, Any]:
+    """统一权威时间源（Asia/Shanghai）。返回 LLM 可直接引用的时间上下文：
+    日期字符串、星期、时间戳、相对日名（今天/明天/昨天）。
+    ai_search translate prompt 和 ai_chat system prompt 都从这里取时间。"""
+    from datetime import datetime, timedelta, timezone
+    try:
+        tz = timezone(timedelta(hours=8))
+    except Exception:
+        tz = None
+    now = datetime.now(tz) if tz else datetime.now()
+    weekday_cn = ["一", "二", "三", "四", "五", "六", "日"][now.weekday()]
+    base = now.date()
+
+    def _rel(offset: int) -> str:
+        d = base + timedelta(days=offset)
+        return d.strftime("%Y-%m-%d")
+
+    return {
+        "date": base.strftime("%Y-%m-%d"),
+        "time": now.strftime("%H:%M:%S"),
+        "weekday": f"星期{weekday_cn}",
+        "today": _rel(0),
+        "yesterday": _rel(-1),
+        "tomorrow": _rel(1),
+        "day_after_tomorrow": _rel(2),
+        "day_before_yesterday": _rel(-2),
+        "ts": int(now.timestamp()),
+    }
+
+
+def format_now_for_prompt() -> str:
+    """拼一段可直接塞进 system prompt / translate prompt 的时间说明。"""
+    n = get_now_info()
+    return (
+        f"当前时间（Asia/Shanghai）：{n['date']} {n['weekday']} {n['time']}。"
+        f"今天={n['today']}，昨天={n['yesterday']}，明天={n['tomorrow']}，"
+        f"后天={n['day_after_tomorrow']}，前天={n['day_before_yesterday']}。"
+    )
 
 
 # 口语化区域 → 覆盖城市（确定性展开，不依赖 LLM 是否听话；DB Prompt 可另补充）
@@ -125,6 +254,17 @@ REGION_ALIAS = {
     "长三角": ["上海", "南京", "杭州", "苏州", "无锡", "宁波"],
     "京津冀": ["北京", "天津", "石家庄"],
     "东北": ["沈阳", "大连", "长春", "哈尔滨"],
+}
+
+
+# 纯地区词集合（省/市名）：地区已由 SQL 强拦截保证，不应占用 FT 关键词位
+# （否则"广东/广西/海南…"会挤掉"中国移动/电信/联通"等真正的主体词）
+REGION_WORD_SET = {
+    "广东", "广西", "海南", "香港", "澳门", "上海", "江苏", "浙江", "安徽", "福建", "江西", "山东",
+    "北京", "天津", "河北", "山西", "内蒙古", "河南", "湖北", "湖南", "陕西", "甘肃", "青海",
+    "宁夏", "新疆", "重庆", "四川", "贵州", "云南", "西藏", "辽宁", "吉林", "黑龙江",
+    "广州", "深圳", "佛山", "东莞", "中山", "珠海", "惠州", "江门", "肇庆", "韶关", "清远", "云浮",
+    "汕头", "潮州", "揭阳", "汕尾", "湛江", "茂名", "阳江", "河源", "梅州",
 }
 
 
@@ -152,7 +292,7 @@ def _default_cond(query: str) -> Dict[str, Any]:
     return dict(keywords=_fallback_keywords(query), region_code=None, region_name=None,
                 date_from=None, date_to=None, notice_type=None,
                 procure_type=None, customer_group=None,
-                budget_min=None, budget_max=None, synonyms=[])
+                budget_min=None, budget_max=None, synonyms=[], exclude_keywords=[])
 
 
 def translate_query(query: str) -> Tuple[Dict[str, Any], bool]:
@@ -195,11 +335,26 @@ def translate_query(query: str) -> Tuple[Dict[str, Any], bool]:
         syn = data.get("synonyms")
         data["synonyms"] = [str(s).strip() for s in syn if isinstance(s, str) and s.strip()][:10] \
             if isinstance(syn, list) else []
+        exc = data.get("exclude_keywords")
+        data["exclude_keywords"] = [str(s).strip() for s in exc
+                                    if isinstance(s, str) and str(s).strip()][:6] \
+            if isinstance(exc, list) else []
         for k in default:
             data.setdefault(k, default[k])
+        # 维度权重：LLM 按用户意图给出，归一化到合计 100；缺失/非法则留空走代码默认
+        w = data.get("weights")
+        if isinstance(w, dict):
+            vals = {k: max(0.0, float(w.get(k) or 0)) for k in ("topic", "region", "type", "time")}
+            tot = sum(vals.values())
+            if tot > 0:
+                data["weights"] = {k: round(v / tot * 100, 1) for k, v in vals.items()}
+            else:
+                data.pop("weights", None)
+        else:
+            data.pop("weights", None)
         result = _expand_region_aliases(query, data)
-        # 写入缓存
-        cache_set(ck, result, ttl=600)
+        # 写入缓存（转译结果对同一 query 高度稳定，缓存 1 小时，减少重复 LLM 与结果抖动）
+        cache_set(ck, result, ttl=3600)
         return result, True
     except Exception as e:  # noqa: BLE001
         logger.warning(f"[ai_search] 转译失败，降级关键词: {e}")
@@ -258,27 +413,34 @@ def build_ft_query(keywords: List[str], mode: str = "or",
     - 关键词必须带引号（ngram 下裸词会被拆成单 bigram 全库噪音）
     - AND 用 + 前缀；len<2 的词 ngram 无法索引，丢弃
     - 全部词都过短 → 返回 (None, dropped)（AGAINST('') 会 1064，整层跳过 FT）
+    - keywords 优先占前 8 位，synonyms 只填剩余到 12（避免同义词挤掉业务主体词）
     返回 (表达式或 None, 被丢弃的短词列表)。"""
-    words = list(keywords or [])
-    if extra:
-        words = words + list(extra)
     dropped: List[str] = []
     seen = set()
     cleaned: List[str] = []
-    for w in words:
-        w = _FT_SPECIAL.sub("", str(w or "")).strip()
-        if not w:
-            continue
-        if len(w) < 2:
-            if w not in dropped:
-                dropped.append(w)
-            continue
-        if w in seen:
-            continue
-        seen.add(w)
-        cleaned.append(w)
-        if len(cleaned) >= 8:
-            break
+
+    def _push(w_list: List[str], cap: int) -> None:
+        for w in w_list:
+            if len(cleaned) >= cap:
+                break
+            w = _FT_SPECIAL.sub("", str(w or "")).strip()
+            if not w:
+                continue
+            if len(w) < 2:
+                if w not in dropped:
+                    dropped.append(w)
+                continue
+            if w in seen:
+                continue
+            seen.add(w)
+            cleaned.append(w)
+
+    # keywords 先入池（上限 8，保证核心词优先）
+    _push(list(keywords or []), 8)
+    # extra/synonyms 补位：剔除纯地区词，只填剩余到 12
+    if extra:
+        _push([w for w in extra if str(w).strip() not in REGION_WORD_SET], 12)
+
     if not cleaned:
         return None, dropped
     if mode == "and" and len(cleaned) >= 2:
@@ -310,92 +472,171 @@ def _notice_type_id(name: str) -> Optional[int]:
 
 def search_candidates(cond: Dict[str, Any], query: str = ""
                       ) -> Tuple[List[Dict[str, Any]], bool, Dict[str, Any]]:
-    """按条件粗筛候选。
-    
-    【优化】region/date/type/group 已改为软过滤（加权排序），不再硬剔除。
-    策略简化为：ft_or_exp(+同义词) → like_or 兜底 → latest 纯最新
+    """按条件粗筛候选（明确意图 = 强拦截）。
+
+    分层策略（严格 → 放宽），地区是铁律、永不放开：
+      L0 全条件（地区 + 时间 + 类型）
+      L1 放时间
+      L2 放时间 + 类型
+    每层内 match 顺序：FT(+同义词) → FT(仅关键词) → LIKE 兜底。
+    层级一有结果即采用（地区不会因结果少而放开）；全空且无地区约束才退纯最新。
     返回 (候选列表, 是否放宽了日期, 诊断 meta)。"""
     keywords = cond.get("keywords") or []
     synonyms = cond.get("synonyms") or []
+    has_region = _has_region_constraint(cond)
     has_date = bool(cond.get("date_from") or cond.get("date_to"))
-    
-    # lv 参数已无实际意义（软过滤不依赖它），保留空 dict 兼容接口
-    _lv = {}
+    has_type = bool(cond.get("notice_type") or cond.get("procure_type") or cond.get("customer_group"))
 
     meta: Dict[str, Any] = {"match_mode": "latest", "relax_level": "latest",
-                            "dropped_short": []}
+                            "dropped_short": [], "region_locked": has_region}
 
-    strategies: List[Tuple[str, Dict[str, bool], Optional[Dict[str, Any]], str]] = []
+    # ---- 条件严格度层（地区始终保留）----
+    raw_levels = [{"region": has_region, "date": has_date, "type": has_type, "label": "strict"}]
+    if has_date:
+        raw_levels.append({"region": has_region, "date": False, "type": has_type, "label": "date_relaxed"})
+    if has_date or has_type:
+        raw_levels.append({"region": has_region, "date": False, "type": False, "label": "loose"})
+    levels: List[Dict[str, Any]] = []
+    seen_lv: set = set()
+    for L in raw_levels:
+        k = (L["region"], L["date"], L["type"])
+        if k not in seen_lv:
+            seen_lv.add(k)
+            levels.append(L)
+
+    # ---- 关键词匹配策略 ----
     ft_cols = _ft_columns()
-    
+    matches: List[Tuple[str, Optional[Dict[str, Any]]]] = []
     if ft_cols and keywords:
         or_expr, dropped1 = build_ft_query(keywords, "or")
         exp_expr, dropped2 = build_ft_query(keywords, "or", extra=synonyms)
         meta["dropped_short"] = sorted(set(dropped1 + dropped2))
-        
+        if exp_expr and or_expr and exp_expr != or_expr:
+            matches.append(("ft_or_exp", {"kind": "ft", "cols": ft_cols, "expr": exp_expr}))
         if or_expr:
-            ft_match = {"kind": "ft", "cols": ft_cols}
-            # 优先用带同义词的扩展查询
-            if exp_expr and exp_expr != or_expr:
-                strategies.append(("ft_or_exp", _lv, dict(ft_match, expr=exp_expr), "soft"))
-            strategies.append(("ft_or", _lv, dict(ft_match, expr=or_expr), "soft"))
-            # FT 无结果 → LIKE 兜底
-            strategies.append(("like_or", _lv, {"kind": "like"}, "like"))
-        else:
-            meta["match_mode"] = "like"
-            strategies.append(("like_or", _lv, {"kind": "like"}, "like"))
-    else:
-        # 索引缺失 / 无关键词 → LIKE
-        meta["match_mode"] = "like"
-        strategies.append(("like_or", _lv, {"kind": "like"}, "like"))
+            matches.append(("ft_or", {"kind": "ft", "cols": ft_cols, "expr": or_expr}))
+    matches.append(("like_or", {"kind": "like"}))
 
-    # 逐层累积
-    merged: Dict[int, Dict[str, Any]] = {}
-    order: List[str] = []
-    first_mode = strategies[0][0] if strategies else "latest"
-    
-    for mode, lv, match, relax in strategies:
-        rows = _fetch_rows(cond, lv, match)
-        for r in rows:
-            if r["id"] not in merged:
-                merged[r["id"]] = r
-                order.append(mode)
-        if len(merged) >= MIN_CANDIDATES:
-            break
+    # ---- 逐层取数 ----
+    for L in levels:
+        merged: Dict[int, Dict[str, Any]] = {}
+        order: List[str] = []
+        for mname, match in matches:
+            rows = _fetch_rows(cond, match, use_region=L["region"],
+                               use_date=L["date"], use_type=L["type"])
+            for r in rows:
+                if r["id"] not in merged:
+                    merged[r["id"]] = r
+                    order.append(mname)
+            if len(merged) >= MIN_CANDIDATES:
+                break
+        if merged:
+            meta["match_mode"] = order[0] if order else "like"
+            meta["relax_level"] = L["label"]
+            meta["layer_counts"] = {m: order.count(m) for m in set(order)}
+            date_relaxed = bool(has_date and not L["date"])
+            candidates = [merged[k] for k in merged]
+            candidates, sem_meta = _augment_with_semantic(
+                candidates, cond, query,
+                use_region=L["region"], use_date=L["date"], use_type=L["type"])
+            meta.update(sem_meta)
+            return candidates, date_relaxed, meta
 
-    if merged:
-        meta["match_mode"] = first_mode
-        meta["relax_level"] = "soft"
-        candidates = [merged[k] for k in merged]
-        meta["layer_counts"] = {m: order.count(m) for m in set(order)}
-        candidates, sem_meta = _augment_with_semantic(candidates, cond, query)
-        meta.update(sem_meta)
-        return candidates, False, meta
+    # ---- 全空 ----
+    if has_region:
+        # 地区强拦截：不给外地结果，直接空态（前端提示该地区暂无匹配）
+        meta["relax_level"] = "empty_region"
+        return [], has_date, meta
 
-    # 所有策略 0 行 → 最终兜底：纯时间倒序
-    rows = _fetch_rows(dict(cond, keywords=[]), _lv, None)
+    # 无地区约束 → 纯最新兜底
+    rows = _fetch_rows(dict(cond, keywords=[]), None,
+                       use_region=False, use_date=False, use_type=False)
     meta["match_mode"] = "latest"
     meta["relax_level"] = "latest"
-    rows, sem_meta = _augment_with_semantic(rows, cond, query)
+    rows, sem_meta = _augment_with_semantic(rows, cond, query,
+                                            use_region=False, use_date=False, use_type=False)
     meta.update(sem_meta)
     return rows, has_date, meta
 
 
-def _fetch_rows(cond: Dict[str, Any], lv: Dict[str, bool],
-                match: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _strong_filters(cond: Dict[str, Any], params: Dict[str, Any],
+                    use_region: bool = True, use_date: bool = True,
+                    use_type: bool = True) -> List[str]:
+    """构造「明确意图 → 强拦截」的 WHERE 片段（地区/时间/类型），供召回与计数共用。
+    参数写入 params，返回 where 列表（用别名 b）。"""
+    out: List[str] = []
+    if use_region:
+        prefixes = cond.get("region_prefixes")
+        code = str(cond.get("region_code") or "").strip()
+        rp: List[str] = []
+        if prefixes:
+            for i, p in enumerate(prefixes):
+                params[f"_rp{i}"] = p + "%"
+                rp.append(f"b.region_code LIKE :_rp{i}")
+        elif len(code) == 6 and code.isdigit():
+            if code.endswith("0000"):
+                params["_rp"] = code[:2] + "%"
+                rp.append("b.region_code LIKE :_rp")
+            elif code.endswith("00"):
+                params["_rp"] = code[:4] + "%"
+                rp.append("b.region_code LIKE :_rp")
+            else:
+                params["_rp"] = code
+                rp.append("b.region_code = :_rp")
+        if rp:
+            out.append("(" + " OR ".join(rp) + ")")
+    if use_date:
+        if cond.get("date_from"):
+            params["_df"] = cond["date_from"]
+            out.append("b.publish_time >= :_df")
+        if cond.get("date_to"):
+            params["_dt"] = cond["date_to"] + " 23:59:59"
+            out.append("b.publish_time <= :_dt")
+    if use_type:
+        if cond.get("notice_type"):
+            nid = _notice_type_id(cond["notice_type"])
+            if nid:
+                params["_nt"] = nid
+                out.append("b.notice_type_id = :_nt")
+        if cond.get("procure_type"):
+            params["_pt"] = f"%{cond['procure_type']}%"
+            out.append("b.procure_type LIKE :_pt")
+        if cond.get("customer_group"):
+            params["_cg"] = cond["customer_group"]
+            out.append("b.customer_group = :_cg")
+    return out
+
+
+def _exclude_where(cond: Dict[str, Any], params: Dict[str, Any]) -> List[str]:
+    """否定意图：exclude_keywords 命中标题或正文即排除（始终生效）。"""
+    out: List[str] = []
+    words = [str(w).strip() for w in (cond.get("exclude_keywords") or []) if str(w).strip()][:6]
+    for i, w in enumerate(words):
+        params[f"_ex{i}"] = f"%{w}%"
+        out.append(f"(b.title NOT LIKE :_ex{i} AND b.content_text NOT LIKE :_ex{i})")
+    return out
+
+
+def _fetch_rows(cond: Dict[str, Any], match: Optional[Dict[str, Any]],
+                use_region: bool = True, use_date: bool = True,
+                use_type: bool = True) -> List[Dict[str, Any]]:
     """按一层策略取候选。match: {"kind":"ft","cols":[...],"expr":...} / {"kind":"like"} / None(纯最新)。
-    严禁 SELECT content / content_text 大列（snippet 只取 LEFT 前 400 字）。
-    
-    【优化】region/date/type/group 改为软过滤（加权排序），不再硬剔除。"""
+
+    明确意图 → 强拦截（SQL WHERE 硬过滤）：
+    - use_region: 地区（region_prefixes / region_code）硬匹配，地区不符直接不进候选
+    - use_date:   时间区间硬匹配
+    - use_type:   公告类型 / 招采方式 / 客群硬匹配
+    严禁 SELECT content / content_text 大列（snippet 只取 LEFT 前 400 字）。"""
     from app.database import SessionLocal
     db = SessionLocal()
     try:
         where = ["b.status = 1"]
         params: Dict[str, Any] = {}
         rank_expr_parts = []
-        keywords = cond.get("keywords") or []
+        keywords = []
+        match_cols = ""
         ft_expr = None
-        
+
         # ===== 关键词匹配（硬过滤）=====
         if match and match["kind"] == "ft":
             ft_expr = match["expr"]
@@ -403,11 +644,11 @@ def _fetch_rows(cond: Dict[str, Any], lv: Dict[str, bool],
             where.append(f"MATCH({match_cols}) AGAINST(:ft IN BOOLEAN MODE) > 0")
             params["ft"] = ft_expr
         elif match and match["kind"] == "like":
-            words = list(keywords)
+            keywords = list(cond.get("keywords") or [])
             for s in cond.get("synonyms") or []:
-                if s and s not in words:
-                    words.append(s)
-            keywords = words[:10]
+                if s and s not in keywords:
+                    keywords.append(s)
+            keywords = keywords[:10]
             for i, kw in enumerate(keywords):
                 params[f"kw{i}"] = f"%{kw}%"
                 rank_expr_parts.append(
@@ -420,46 +661,11 @@ def _fetch_rows(cond: Dict[str, Any], lv: Dict[str, bool],
                     for i in range(len(keywords))
                 ) + ")")
 
-        # ===== 软过滤加权（region/date/type/group）=====
-        # 地区匹配加分
-        code = str(cond.get("region_code") or "").strip()
-        if len(code) == 6 and code.isdigit():
-            if code.endswith("0000"):
-                params["_rp"] = code[:2] + "%"
-                rank_expr_parts.append("(CASE WHEN b.region_code LIKE :_rp THEN 5 ELSE 0 END)")
-            elif code.endswith("00"):
-                params["_rp"] = code[:4] + "%"
-                rank_expr_parts.append("(CASE WHEN b.region_code LIKE :_rp THEN 5 ELSE 0 END)")
-            else:
-                params["_rp"] = code
-                rank_expr_parts.append("(CASE WHEN b.region_code = :_rp THEN 5 ELSE 0 END)")
-        
-        # 日期范围加分
-        if cond.get("date_from"):
-            params["_df"] = cond["date_from"]
-            rank_expr_parts.append("(CASE WHEN b.publish_time >= :_df THEN 3 ELSE 0 END)")
-        if cond.get("date_to"):
-            params["_dt"] = cond["date_to"] + " 23:59:59"
-            rank_expr_parts.append("(CASE WHEN b.publish_time <= :_dt THEN 3 ELSE 0 END)")
-        
-        # 公告类型加分
-        if cond.get("notice_type"):
-            nid = _notice_type_id(cond["notice_type"])
-            if nid:
-                params["_nt"] = nid
-                rank_expr_parts.append("(CASE WHEN b.notice_type_id = :_nt THEN 4 ELSE 0 END)")
-        
-        # 招采类型加分
-        if cond.get("procure_type"):
-            params["_pt"] = f"%{cond['procure_type']}%"
-            rank_expr_parts.append("(CASE WHEN b.procure_type LIKE :_pt THEN 3 ELSE 0 END)")
-        
-        # 客群加分
-        if cond.get("customer_group"):
-            params["_cg"] = cond["customer_group"]
-            rank_expr_parts.append("(CASE WHEN b.customer_group = :_cg THEN 2 ELSE 0 END)")
-        
-        # ===== 预算过滤（保留硬过滤，因为超出预算的结果无意义）=====
+        # ===== 地区/时间/类型强拦截 + 否定词排除 =====
+        where.extend(_strong_filters(cond, params, use_region, use_date, use_type))
+        where.extend(_exclude_where(cond, params))
+
+        # ===== 预算过滤（始终硬过滤，超出预算的结果无意义）=====
         if cond.get("budget_min") is not None:
             where.append("b.budget >= :bmin")
             params["bmin"] = cond["budget_min"] * 10000
@@ -471,14 +677,12 @@ def _fetch_rows(cond: Dict[str, Any], lv: Dict[str, bool],
         rank_expr = " + ".join(rank_expr_parts) if rank_expr_parts else ""
         if ft_expr:
             ft_select = f", MATCH({match_cols}) AGAINST(:ft IN BOOLEAN MODE) AS ft_rank"
-            if rank_expr:
-                order_clause = f"(ft_rank + {rank_expr}) DESC, b.publish_time DESC"
-            else:
-                order_clause = "ft_rank DESC, b.publish_time DESC"
+            order_clause = "ft_rank DESC, b.publish_time DESC" if not rank_expr \
+                else f"(ft_rank + {rank_expr}) DESC, b.publish_time DESC"
         else:
             order_clause = f"({rank_expr}) DESC, b.publish_time DESC" if rank_expr else "b.publish_time DESC"
             ft_select = ""
-        
+
         sql = text(f"""
             SELECT b.id, b.title, b.tenderee, b.agency, b.procure_type,
                    b.publish_time, b.deadline, b.budget, b.winner_unit, b.project_code,
@@ -540,10 +744,38 @@ def _fetch_bids_by_ids(ids: List[int]) -> List[Dict[str, Any]]:
         db.close()
 
 
+def _semantic_extra_ok(cond: Dict[str, Any], r: Dict[str, Any],
+                       use_region: bool, use_date: bool, use_type: bool) -> bool:
+    """语义新增候选同样要服从强拦截（地区/时间/类型），避免绕过 SQL 硬过滤污染结果。"""
+    if use_region and _region_match(cond, r.get("region_code")) is False:
+        return False
+    if use_date:
+        df, dt = cond.get("date_from"), cond.get("date_to")
+        if df or dt:
+            s = str(r.get("publish_time") or "")[:10]
+            if not s or (df and s < str(df)) or (dt and s > str(dt)):
+                return False
+    if use_type:
+        nt = str(cond.get("notice_type") or "").strip()
+        pt = str(cond.get("procure_type") or "").strip()
+        if nt and nt not in str(r.get("notice_type") or ""):
+            return False
+        if pt and pt not in str(r.get("procure_type") or ""):
+            return False
+    exc = [str(w).strip() for w in (cond.get("exclude_keywords") or []) if str(w).strip()]
+    if exc:
+        blob = str(r.get("title") or "") + " " + str(r.get("snippet") or "")
+        if any(w in blob for w in exc):
+            return False
+    return True
+
+
 def _augment_with_semantic(candidates: List[Dict[str, Any]], cond: Dict[str, Any],
-                           query: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+                           query: str, use_region: bool = True,
+                           use_date: bool = True, use_type: bool = True
+                           ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """向量语义召回：取语义 TopN 与关键词候选求并集，并给每条候选挂上 _sim（余弦）。
-    失败/未建库/关闭时静默降级为纯关键词，不影响主流程。"""
+    新增候选同样受地区/时间/类型强拦截约束。失败/未建库/关闭时静默降级。"""
     if not query or not _semantic_enabled():
         return candidates, {"semantic_enabled": False}
     try:
@@ -564,11 +796,33 @@ def _augment_with_semantic(candidates: List[Dict[str, Any]], cond: Dict[str, Any
             c["_sim"] = s
     missing = [i for i in ordered if i not in existing]
     extra = _fetch_bids_by_ids(missing)
-    # 有地区约束时，语义新增候选必须命中地区，否则不并入（避免污染地区限定查询）
-    extra = [r for r in extra if _region_match(cond, r.get("region_code")) is not False]
+    # 语义新增候选必须同时通过地区/时间/类型强拦截，否则不并入
+    extra = [r for r in extra
+             if _semantic_extra_ok(cond, r, use_region, use_date, use_type)]
     for r in extra:
         r["_sim"] = sim_by_id.get(r["id"], 0.0)
     return candidates + extra, {"semantic_enabled": True, "semantic_added": len(extra)}
+
+
+def _dedup_by_title_prefix(items: List[Dict[str, Any]],
+                           prefix_len: int = 18) -> List[Dict[str, Any]]:
+    """标题前缀去重：同一项目的不同公告（招标/中标/更正）常共享标题前 15-20 字。
+    project_code 为空时兜底用，避免同一项目多条霸占 Top10。"""
+    seen: set = set()
+    out: List[Dict[str, Any]] = []
+    for it in items:
+        pc = str(it.get("project_code") or "").strip()
+        if pc:
+            # 有 project_code 交给 _dedup_by_project 在后续处理
+            out.append(it)
+            continue
+        title = str(it.get("title") or "").strip()
+        key = title[:prefix_len] if len(title) >= prefix_len else title
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(it)
+    return out
 
 
 def _dedup_by_project(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -794,41 +1048,78 @@ def _score_batch(query: str, batch: List[Dict[str, Any]], date_note: str,
     return out
 
 
+def _has_region_constraint(cond: Optional[Dict[str, Any]]) -> bool:
+    """判断用户是否提了明确地区约束（region_code / region_name / region_prefixes 任一）。"""
+    if not cond:
+        return False
+    return bool(cond.get("region_prefixes")
+                or (cond.get("region_code") and len(str(cond["region_code"]).strip()) == 6)
+                or cond.get("region_name"))
+
+
+def _dim_weights(cond: Optional[Dict[str, Any]]) -> Tuple[float, float, float, float]:
+    """按用户意图返回四维权重 (topic, region, type, time)，各自归一到 0~1 且合计=1。
+
+    - 权重来源：LLM 转译出的 cond["weights"]（按意图动态定），缺失则用默认 W_*。
+    - **未限定的维度权重直接剔除**（不白送满分），只用「用户真正关心的维度 + topic」归一化：
+      例如没提地区，region 权重归 0，总分只由 topic/type/time 决定，避免弱相关项靠"满分维度"混入。
+    """
+    w = (cond or {}).get("weights") or {}
+    wt = float(w.get("topic", W_TOPIC)) if w else float(W_TOPIC)
+    has_r = _has_region_constraint(cond)
+    has_t = bool(cond and (cond.get("notice_type") or cond.get("procure_type")))
+    has_m = bool(cond and (cond.get("date_from") or cond.get("date_to")))
+    wr = (float(w.get("region", W_REGION)) if w else float(W_REGION)) if has_r else 0.0
+    wd = (float(w.get("type", W_TYPE)) if w else float(W_TYPE)) if has_t else 0.0
+    wm = (float(w.get("time", W_TIME)) if w else float(W_TIME)) if has_m else 0.0
+    tot = wt + wr + wd + wm
+    if tot <= 0:
+        return 1.0, 0.0, 0.0, 0.0
+    return wt / tot, wr / tot, wd / tot, wm / tot
+
+
 def score_candidates(query: str, candidates: List[Dict[str, Any]],
                      date_relaxed: bool = False,
                      cond: Optional[Dict[str, Any]] = None,
                      score_cap: Optional[int] = None,
                      ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """分批并行调用 DeepSeek 打分。单批失败只对该批降级本地分并计数。
-    score_cap：送 LLM 打分的候选上限（先用本地关键词粗排取 Top，控制 token 成本）。
-    返回 (按分数降序的完整结果, 诊断 {batch_failures, llm_score_ok})。"""
+    """打分主入口：region/type/time 永远走规则，topic 走 LLM（语义判断）。
+
+    维度分工（核心设计）：
+    - region/type/time 是确定性维度 → 规则算，零 token、零偏移（用户提到地区时尤其可靠）
+    - topic 是语义维度 → 只有 LLM 能判准 → 走 LLM
+    - 四维权重按用户意图由转译层给出（cond.weights），未限定维度权重归零
+
+    分支：
+    1. LLM 可用 → _score_batch_single_topic（LLM 只打 topic，其余规则）
+    2. LLM 不可用 / admin 强制 → _rule_score_batch（全规则兜底）
+
+    返回 (按分数降序的完整结果, 诊断)。"""
     if not candidates:
         return [], {"batch_failures": 0, "llm_score_ok": False}
-    model_cfg = svc.get_model("search")
-    if not (model_cfg.get("api_key") or settings.deepseek_api_key):
-        return _local_score(query, candidates, cond), {"batch_failures": 0, "llm_score_ok": False}
 
+    model_cfg = svc.get_model("search")
+    llm_available = bool(model_cfg.get("api_key") or settings.deepseek_api_key)
+    # 后台开关：强制纯规则（param.search_force_rule_score）——零 token，精度略降，用于压测/降本
+    try:
+        force_rule = bool(svc.get("param.search_force_rule_score", False))
+    except Exception:
+        force_rule = False
+
+    # ===== 路径 A：纯规则打分兜底（LLM 不可用 或 admin 强制）=====
+    if force_rule or not llm_available:
+        logger.info(f"[ai_search] 规则兜底打分（{'admin强制' if force_rule else 'LLM不可用'}）: {query[:30]}")
+        cap = score_cap or SCORE_CAP
+        if len(candidates) > cap:
+            candidates = _cap_by_prescore(query, candidates, cond, cap)
+        results = _rule_score_batch(query, candidates, cond)
+        results.sort(key=lambda x: x["score"], reverse=True)
+        return results, {"batch_failures": 0, "llm_score_ok": True, "mode": "rule"}
+
+    # ===== 路径 B：LLM 只打 topic，region/type/time 规则化（默认主路径）=====
     cap = score_cap or SCORE_CAP
     if len(candidates) > cap:
-        if any(c.get("_sim") is not None for c in candidates):
-            # 混合预排：关键词 Top 70% + 语义 TopN 补齐，保证语义召回结果能进 LLM 打分池
-            kw = _local_score(query, candidates, cond)
-            n_kw = max(1, int(cap * 0.7))
-            pool: List[Dict[str, Any]] = []
-            seen: set = set()
-            for c in kw[:n_kw]:
-                pool.append(c)
-                seen.add(c["id"])
-            for c in sorted(candidates, key=lambda x: x.get("_sim", -1), reverse=True):
-                if len(pool) >= cap:
-                    break
-                if c["id"] not in seen:
-                    pool.append(c)
-                    seen.add(c["id"])
-            candidates = pool
-        else:
-            # 本地关键词粗排，只把最相关的一批送 LLM（使用转译后的 keywords + synonyms）
-            candidates = _local_score(query, candidates, cond)[:cap]
+        candidates = _cap_by_prescore(query, candidates, cond, cap)
 
     date_note = ""
     if date_relaxed:
@@ -840,8 +1131,10 @@ def score_candidates(query: str, candidates: List[Dict[str, Any]],
     batch_results: List[Optional[List[Dict[str, Any]]]] = [None] * len(batches)
     batch_failures = 0
 
+    logger.info(f"[ai_search] LLM-topic + 规则三维打分: {query[:30]}, 候选={len(candidates)}, 批次={len(batches)}")
+
     with ThreadPoolExecutor(max_workers=SCORE_WORKERS) as ex:
-        futs = {ex.submit(_score_batch, query, b, date_note, cond_note, cond): i
+        futs = {ex.submit(_score_batch_single_topic, query, b, date_note, cond_note, cond): i
                 for i, b in enumerate(batches)}
         for fut in as_completed(futs):
             i = futs[fut]
@@ -849,27 +1142,56 @@ def score_candidates(query: str, candidates: List[Dict[str, Any]],
                 batch_results[i] = fut.result()
             except Exception as e:  # noqa: BLE001
                 batch_failures += 1
-                logger.warning(f"[ai_search] 打分批次 {i + 1}/{len(batches)} 失败，本地降级: {e}")
-                batch_results[i] = _local_score(query, batches[i], cond)
+                logger.warning(f"[ai_search] topic 打分批次 {i + 1}/{len(batches)} 失败，规则降级: {e}")
+                batch_results[i] = _rule_score_batch(query, batches[i], cond)
 
     results: List[Dict[str, Any]] = []
     for br in batch_results:
         results.extend(br or [])
     results.sort(key=lambda x: x["score"], reverse=True)
-    return results, {"batch_failures": batch_failures, "llm_score_ok": batch_failures == 0}
+    return results, {"batch_failures": batch_failures,
+                     "llm_score_ok": batch_failures == 0, "mode": "llm-topic"}
+
+
+def _cap_by_prescore(query: str, candidates: List[Dict[str, Any]],
+                     cond: Optional[Dict[str, Any]],
+                     cap: int) -> List[Dict[str, Any]]:
+    """按 cap 截断候选：标题前缀去重后，用混合预排（规则分 + 语义向量）取 Top cap。"""
+    cands = _dedup_by_title_prefix(candidates)
+    if len(cands) <= cap:
+        return cands
+    # 有语义向量时：规则分排前 70% + 语义补齐到 cap
+    if any(c.get("_sim") is not None for c in cands):
+        rule_scored = _rule_score_batch(query, cands, cond)
+        rule_scored.sort(key=lambda x: x["score"], reverse=True)
+        n_rule = max(1, int(cap * 0.7))
+        pool: List[Dict[str, Any]] = []
+        seen: set = set()
+        for c in rule_scored[:n_rule]:
+            c.pop("score", None); c.pop("reason", None)
+            pool.append(c); seen.add(c["id"])
+        for c in sorted(cands, key=lambda x: x.get("_sim", -1), reverse=True):
+            if len(pool) >= cap:
+                break
+            if c["id"] not in seen:
+                pool.append(c); seen.add(c["id"])
+        logger.info(f"[ai_search] 混合预排: 规则{n_rule} + 语义补到{cap}")
+        return pool
+    # 无语义：纯规则分预排
+    rule_scored = _rule_score_batch(query, cands, cond)
+    rule_scored.sort(key=lambda x: x["score"], reverse=True)
+    kept = rule_scored[:cap]
+    for c in kept:
+        c.pop("score", None); c.pop("reason", None)
+    logger.info(f"[ai_search] 纯规则预排: {len(cands)}→{cap}")
+    return kept
 
 
 def _local_score(query: str, candidates: List[Dict[str, Any]],
                  cond: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     """降级/粗排：本地关键词加权打分。
     优先使用 LLM 转译后的 keywords + synonyms，失败时用原始 query 分词。"""
-    # 优先用转译后的关键词
-    if cond:
-        kws = list(cond.get("keywords") or []) + list(cond.get("synonyms") or [])
-    else:
-        kws = _fallback_keywords(query)
-    kws = [k for k in kws if len(k) >= 2][:12]  # 去空、限长
-
+    kws = _collect_kws(query, cond)
     out = []
     for c in candidates:
         text_blob = (c["title"] or "") + " " + (c.get("snippet") or "")
@@ -882,6 +1204,301 @@ def _local_score(query: str, candidates: List[Dict[str, Any]],
         score = int(hits / max_hits * 90) if max_hits else 0
         out.append({**c, "score": score, "reason": "本地关键词匹配"})
     return sorted(out, key=lambda x: x["score"], reverse=True)
+
+
+def _collect_kws(query: str, cond: Optional[Dict[str, Any]] = None) -> List[str]:
+    """统一关键词收集：优先用 LLM 转译的 keywords + synonyms，失败时用原始 query 分词。"""
+    if cond:
+        kws = list(cond.get("keywords") or []) + list(cond.get("synonyms") or [])
+    else:
+        kws = _fallback_keywords(query)
+    return [k for k in kws if len(k) >= 2][:12]
+
+
+# ---------------------------------------------------------------- #
+#  4.5 规则化打分（零 token 消耗，当有地区约束或完全不需要 LLM 时走这个分支）
+# ---------------------------------------------------------------- #
+
+def _rule_region_score(cond: Optional[Dict[str, Any]], region_code: Any) -> int:
+    """地区维度规则打分：精确命中 100，同省/同大区 75~90，越界 0，未限定 100。"""
+    if not cond:
+        return 100
+    prefixes = cond.get("region_prefixes")
+    rc = str(cond.get("region_code") or "").strip()
+    code = str(region_code or "").strip()
+
+    # 邻接查询（X周边/附近）：邻市满分，核心城市本身降权，其余不相关
+    core = str(cond.get("surround_core") or "").strip()
+    if core:
+        if not code:
+            return 0
+        core_prefix = str((CITY_NEIGHBORS.get(core) or {}).get("code") or "")
+        if core_prefix and code.startswith(core_prefix):
+            return 85    # 核心城市本身：用户要的是周边，略降权
+        if prefixes and any(code.startswith(p) for p in prefixes):
+            return 100   # 目标邻市
+        return 0
+
+    # 用户未限定地区 → 给满分（不扣分）
+    if not prefixes and (not rc or len(rc) != 6):
+        return 100
+
+    # 有约束但候选无码 → 无法确认，判 0
+    if not code:
+        return 0
+
+    # 大区前缀集合匹配：命中任一前缀即视为完全落在用户要的范围内 → 100
+    if prefixes:
+        if any(code == p or code.startswith(p) for p in prefixes):
+            return 100
+        return 0
+
+    # 单一 region_code 匹配
+    if rc.endswith("0000"):
+        # 省级码 → 同省 90
+        if code.startswith(rc[:2]):
+            return 90
+        return 0
+    if rc.endswith("00"):
+        # 市级码 → 只认同市；同省其他市不算命中（用户明确到市，不应被邻市结果污染）
+        if code.startswith(rc[:4]):
+            return 95
+        return 0
+    # 区县级 → 精确 100
+    if code == rc:
+        return 100
+    if code.startswith(rc[:4]):
+        return 90
+    if code.startswith(rc[:2]):
+        return 75
+    return 0
+
+
+def _rule_time_score(cond: Optional[Dict[str, Any]], publish_time: Any) -> int:
+    """时间维度规则打分：区间内 100，超出 ≤7天 80，≤30天 50，明显超 0，未限定 100。"""
+    if not cond:
+        return 100
+    df = cond.get("date_from")
+    dt = cond.get("date_to")
+    if not df and not dt:
+        return 100
+    if not publish_time:
+        return 50  # 无发布时间，给中间分
+
+    from datetime import datetime, timedelta
+    try:
+        pt = datetime.strptime(str(publish_time)[:10], "%Y-%m-%d")
+    except ValueError:
+        return 50
+
+    score = 100
+
+    if df:
+        try:
+            d0 = datetime.strptime(str(df), "%Y-%m-%d")
+            delta = (d0 - pt).days  # 正值=发布早于起始日
+            if delta > 0:
+                if delta <= 7:
+                    score = min(score, 80)
+                elif delta <= 30:
+                    score = min(score, 50)
+                else:
+                    score = min(score, 0)
+        except ValueError:
+            pass
+
+    if dt:
+        try:
+            d1 = datetime.strptime(str(dt), "%Y-%m-%d")
+            delta = (pt - d1).days  # 正值=发布晚于截止日
+            if delta > 0:
+                if delta <= 7:
+                    score = min(score, 80)
+                elif delta <= 30:
+                    score = min(score, 50)
+                else:
+                    score = min(score, 0)
+        except ValueError:
+            pass
+
+    return score
+
+
+def _rule_type_score(cond: Optional[Dict[str, Any]], notice_type: Any,
+                     procure_type: Any) -> int:
+    """公告类型规则打分：精确匹配 100，模糊 80，未限定 100，不符 0。"""
+    if not cond:
+        return 100
+    nt = str(cond.get("notice_type") or "").strip()
+    pt = str(cond.get("procure_type") or "").strip()
+    if not nt and not pt:
+        return 100
+
+    cand_nt = str(notice_type or "").strip()
+    cand_pt = str(procure_type or "").strip()
+
+    score = 100
+    matched = False
+
+    if nt:
+        if cand_nt and nt in cand_nt:
+            matched = True
+        else:
+            score = 0  # 用户明确指定了公告类型但不符 → 给 0
+
+    if pt:
+        if cand_pt and pt in cand_pt:
+            matched = True
+        else:
+            score = min(score, 80 if nt else 0)  # 采招方式没匹配 → 扣到 80 或 0
+
+    return score
+
+
+def _rule_topic_score(query: str, cond: Optional[Dict[str, Any]],
+                      cand: Dict[str, Any]) -> int:
+    """主题维度规则打分：核心关键词命中的加权分（60%）+ 向量相似度（40%）。
+    - 只用 cond.keywords 作「主题核心词」；synonyms 里的地区展开词（广东/广西…）
+      只用于召回，不算主题命中，否则"广东XX培训"这类只沾地名的公告会被误判相关。
+    - 无向量时退化为纯关键词命中。"""
+    if cond:
+        core = [str(k) for k in (cond.get("keywords") or []) if len(str(k)) >= 2][:12]
+        syn = [str(k) for k in (cond.get("synonyms") or []) if len(str(k)) >= 2][:12]
+    else:
+        core, syn = _fallback_keywords(query), []
+    if not core:                       # 核心词为空（如已被周边清洗），退回同义词做主题词
+        core, syn = syn, []
+
+    text_blob = (cand.get("title") or "") + " " + (cand.get("snippet") or "")
+    text_lower = text_blob.lower()
+    title_lower = (cand.get("title") or "").lower()
+
+    if core:
+        title_hits = sum(2 for k in core if k.lower() in title_lower)
+        body_hits = sum(1 for k in core if k.lower() in text_lower and k.lower() not in title_lower)
+        syn_hits = sum(0.5 for k in syn if k.lower() in text_lower)   # 同义词只算半权
+        max_hits = len(core) * 3
+        kw_score = int(round((title_hits + body_hits + syn_hits) / max_hits * 100))
+        kw_score = min(100, max(0, kw_score))
+    else:
+        kw_score = 0
+
+    sim = cand.get("_sim")
+    if sim is not None:
+        try:
+            sim_score = int(round(max(0.0, min(1.0, float(sim))) * 100))
+            if kw_score == 0:
+                # 纯语义命中（关键词 0）：语义 ≥ 70 才给基础分，否则视为噪声丢弃
+                return sim_score if sim_score >= 70 else 0
+            # 关键词为主；语义只在其更高时抬分，不压低已命中的关键词分
+            return min(100, max(kw_score, int(round(kw_score * 0.6 + sim_score * 0.4))))
+        except (TypeError, ValueError):
+            pass
+    return kw_score
+
+
+def _rule_score_batch(query: str, batch: List[Dict[str, Any]],
+                      cond: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """纯规则打分：region/type/time/topic 全确定性计算，零 token 零延迟。
+    权重按用户意图动态取（cond.weights），未限定维度权重归零、不白送满分。"""
+    wt, wr, wd, wm = _dim_weights(cond)
+    out = []
+    for c in batch:
+        topic = _rule_topic_score(query, cond, c)   # 已含向量相似度，不再二次融合
+        region = _rule_region_score(cond, c.get("region_code"))
+        tp = _rule_type_score(cond, c.get("notice_type"), c.get("procure_type"))
+        time_ = _rule_time_score(cond, c.get("publish_time"))
+
+        total = wt * topic + wr * region + wd * tp + wm * time_
+        total = int(round(total))
+
+        # 硬性封顶
+        if topic == 0:
+            total = min(total, 25)
+        has_region = bool(cond and (cond.get("region_code") or cond.get("region_prefixes")))
+        if has_region and region == 0:
+            total = min(total, 45)   # 地区明确不符：压到"辅助低档"，不占高相关
+
+        total = max(0, min(100, total))
+        reason = f"规则打分 topic={topic} region={region} type={tp} time={time_}"
+        out.append({**c, "score": total, "reason": reason})
+    return out
+
+
+def _score_batch_single_topic(query: str, batch: List[Dict[str, Any]],
+                              date_note: str, cond_note: str,
+                              cond: Optional[Dict[str, Any]] = None
+                              ) -> List[Dict[str, Any]]:
+    """LLM 只打 topic 一维，region/type/time 用规则算出；权重按用户意图动态取。token 大幅减少。"""
+    from app.services.llm import chat_json
+    model_cfg = svc.get_model("search")
+    prompt = """你是标讯相关性评分员。对每条候选公告，只给 topic（主题吻合度）一个维度 0~100 的整数。
+
+刻度锚点（必须用连续刻度，不要只在两端取值）：
+- 完全同一类项目 90~100（含用户指定主体的直接相关项目：如"三大运营商"→ 移动/电信/联通/铁塔的运营、拓展、合作、采购类项目，一律按此档）
+- 同一业务领域 70~88
+- 相关上下游/泛领域 45~65
+- 只是地区/单位沾边、主题无关 10~40
+- 完全不同 0~8
+
+重要：同批主题相近的公告 topic 必须接近，请按吻合度给出有区分度的连续分数。
+只输出 JSON：{"results":[{"id":1,"topic":82}]}"""
+
+    items = [
+        {"id": c["id"], "title": c["title"],
+         "snippet": (c.get("snippet") or "")[:120]}
+        for c in batch
+    ]
+    scores = chat_json(
+        [
+            {"role": "system", "content": prompt},
+            {"role": "user", "content":
+                f"用户检索意图：{query}{cond_note}{date_note}\n候选公告 JSON：\n"
+                + json.dumps(items, ensure_ascii=False)},
+        ],
+        expect="array",
+        json_mode=True,
+        temperature=0,
+        max_tokens=1200,
+        timeout=60,
+        tag="score-topic",
+        model_override=model_cfg.get("model"),
+        base_url_override=model_cfg.get("base_url"),
+        api_key_override=model_cfg.get("api_key"),
+    )
+    by_id = {int(s["id"]): int(s.get("topic", 0))
+             for s in scores if isinstance(s, dict) and s.get("id") is not None}
+    wt, wr, wd, wm = _dim_weights(cond)
+    out = []
+    for c in batch:
+        topic = max(0, min(100, by_id.get(c["id"], 0)))
+        region = _rule_region_score(cond, c.get("region_code"))
+        tp = _rule_type_score(cond, c.get("notice_type"), c.get("procure_type"))
+        time_ = _rule_time_score(cond, c.get("publish_time"))
+
+        total = wt * topic + wr * region + wd * tp + wm * time_
+
+        # 语义融合：只加分不扣分；但仅当主题已及格（topic>=50）才允许抬升，
+        # 避免"向量相似度高但主题不相关"的项被抬进高相关档
+        sim = c.get("_sim")
+        if sim is not None and topic >= 50:
+            try:
+                blended = 0.85 * total + 0.15 * max(0.0, min(1.0, float(sim))) * 100
+                total = max(total, blended)
+            except (TypeError, ValueError):
+                pass
+        total = int(round(total))
+
+        if topic == 0:
+            total = min(total, 25)
+        has_region = bool(cond and (cond.get("region_code") or cond.get("region_prefixes")))
+        if has_region and region == 0:
+            total = min(total, 45)   # 地区明确不符：压到"辅助低档"，不占高相关
+
+        total = max(0, min(100, total))
+        reason = f"LLM-topic={topic} 规则-region={region}/type={tp}/time={time_}"
+        out.append({**c, "score": total, "reason": reason})
+    return out
 
 
 # ---------------------------------------------------------------- #
@@ -897,8 +1514,9 @@ def _apply_budget_filter(cond: Dict[str, Any],
     dropped = 0
     for c in candidates:
         v = parse_budget_wan(c.get("budget"))
-        if v is None:
-            kept.append(c)      # 解析失败的保留，交打分层判断
+        if v is None or v <= 0:
+            # 解析失败 或 budget="0.00"（库内未填预算，占多数）→ 视为未知，保留交打分层判断
+            kept.append(c)
             continue
         if bmax is not None and v > float(bmax):
             dropped += 1
@@ -914,41 +1532,49 @@ def _apply_budget_filter(cond: Dict[str, Any],
 #  主流程
 # ---------------------------------------------------------------- #
 
-def _count_total(cond: Dict[str, Any]) -> Optional[int]:
-    """关键词全量命中数（status=1，不限 LIMIT、不带地区/日期/类型收紧）。
+def _count_total(cond: Dict[str, Any], with_filters: bool = True) -> Optional[int]:
+    """当前条件下的命中总数（status=1，不限 LIMIT）。
 
-    供前端展示「库里共 N 条含该关键词的标讯，AI 已精排前 M 条」——
-    召回层每层 LIMIT CANDIDATE_LIMIT，打分池只是命中集的头部。
-    FT 优先（与召回同索引同口径），短词/索引缺失退 LIKE；
-    无关键词（纯最新兜底）返回 None，前端不显示该片段。"""
+    with_filters=True（默认）：带地区/时间/类型强拦截 + 排除词，与返回结果同口径，
+        前端「共 N 条」不再出现「说 200 条却只给 23 条」的错位。
+    with_filters=False：仅关键词命中（旧口径，供诊断对比）。
+    无关键词（纯最新兜底）返回 None。"""
     keywords = cond.get("keywords") or []
     if not keywords:
         return None
+    # 与召回同口径：关键词 + 同义词（否则 COUNT 会小于实际候选，出现"说 5 条给 10 条"）
+    all_words = list(keywords)
+    for s in (cond.get("synonyms") or []):
+        if s and s not in all_words:
+            all_words.append(s)
     from app.database import SessionLocal
     db = SessionLocal()
     try:
+        params: Dict[str, Any] = {}
+        where: List[str] = ["b.status = 1"]
         cols = _ft_columns()
         expr: Optional[str] = None
         if cols:
-            expr, _ = build_ft_query(keywords, "or")
+            expr, _ = build_ft_query(all_words, "or")
         if cols and expr:
-            mc = ", ".join(f"`{c}`" for c in cols)
-            sql = text(
-                f"SELECT COUNT(*) FROM bid_info WHERE status = 1 AND "
-                f"MATCH({mc}) AGAINST(:ft IN BOOLEAN MODE) > 0")
-            params: Dict[str, Any] = {"ft": expr}
+            mc = ", ".join(f"b.`{c}`" for c in cols)
+            where.append(f"MATCH({mc}) AGAINST(:ft IN BOOLEAN MODE) > 0")
+            params["ft"] = expr
         else:
+            words = all_words[:10]
             likes = " OR ".join(
                 f"(b.title LIKE :kw{i} OR b.content_text LIKE :kw{i})"
-                for i in range(len(keywords)))
-            sql = text(
-                f"SELECT COUNT(*) FROM bid_info b WHERE b.status = 1 "
-                f"AND ({likes})")
-            params = {f"kw{i}": f"%{kw}%"
-                      for i, kw in enumerate(keywords)}
+                for i in range(len(words)))
+            where.append(f"({likes})")
+            for i, kw in enumerate(words):
+                params[f"kw{i}"] = f"%{kw}%"
+        if with_filters:
+            where.extend(_strong_filters(cond, params))
+            where.extend(_exclude_where(cond, params))
+        sql = text(f"SELECT COUNT(*) FROM bid_info b WHERE {' AND '.join(where)}")
         return int(db.execute(sql, params).scalar() or 0)
     except Exception:
-        logger.warning("[ai_search] total_hits 全量统计失败", exc_info=True)
+        logger.warning("[ai_search] total_hits 统计失败", exc_info=True)
         return None
     finally:
         db.close()
@@ -975,35 +1601,50 @@ def ai_search(query: str, limit: int = 120,
 
     t0 = time.time()
     cond, llm_translate_ok = translate_query(query)
-    # 大区/口语区域（华南/珠三角…）优先：覆盖转译层可能误设的单省 region_code，改用地区码前缀集合
-    grp = _detect_region_group(query)
-    if grp:
-        cond["region_name"] = grp[0]
-        cond["region_prefixes"] = grp[1]
+    # 邻接查询（X周边/附近/周围）优先：把"周边"落成邻市前缀集合，核心城市降权
+    sur = _detect_surrounding(query)
+    if sur:
+        core_city, core_code, near = sur
+        cond = dict(cond)            # 复制，避免污染 translate 缓存对象
+        cond["region_name"] = f"{core_city}周边"
+        cond["region_prefixes"] = near
         cond["region_code"] = None
+        cond["surround_core"] = core_city
+        cond = _strip_surround_words(cond, core_city)
+    else:
+        # 大区/口语区域（华南/珠三角…）次优先：覆盖转译层可能误设的单省 region_code
+        grp = _detect_region_group(query)
+        if grp:
+            cond["region_name"] = grp[0]
+            cond["region_prefixes"] = grp[1]
+            cond["region_code"] = None
     candidates, date_relaxed, meta = search_candidates(cond, query)
     candidates, budget_dropped = _apply_budget_filter(cond, candidates)
     scored, score_diag = score_candidates(query, candidates, date_relaxed=date_relaxed,
                                           cond=cond, score_cap=score_cap)
+    # 用户明确限定地区时，硬剔除地区不符的候选（宁缺毋滥，避免外地项补位污染结果）；
+    # 仅当严格集非空时生效，防止召回/打分开小差导致整页空。
+    if _has_region_constraint(cond):
+        strict = [s for s in scored if _rule_region_score(cond, s.get("region_code")) > 0]
+        if strict:
+            scored = strict
     scored = _dedup_by_project(scored)   # 同一项目多条公告合并（招标/中标/更正）
 
-    if scored and scored[0]["score"] < FALLBACK_MIN_SCORE:
-        # 真无关（最高分都不到展示底线）→ 空态，不给用户看垃圾
+    if scored and scored[0]["score"] < MID_SCORE:
+        # 全量候选最高分都不到 60 → 没有一条像样的，直接空态，不推垃圾充数
         items_out: List[Dict[str, Any]] = []
-        fallback_used = False
-    elif scored and scored[0]["score"] < MID_SCORE:
-        # 兜底：没有 60+ 的结果，只给最接近的 10 条（前端标「兜底参考」并全量展示）
-        items_out = scored[:min(10, limit)]
-        fallback_used = True
+        fallback_used = True     # 语义：兜底已启用且没有好结果
     else:
-        items_out = scored[:limit]
-        fallback_used = False
+        # 有 >=60 的好结果：只取 >=60 的项，宁缺毋滥
+        items_out = [s for s in scored if s["score"] >= MID_SCORE][:limit]
+        fallback_used = scored[0]["score"] < HIGH_SCORE  # 有好结果但没达到高度相关档
     for _it in items_out:      # 不把内部字段 _sim 暴露给前端
         _it.pop("_sim", None)
     high_count = sum(1 for s in items_out if s["score"] >= HIGH_SCORE)
     mid_count = sum(1 for s in items_out if MID_SCORE <= s["score"] < HIGH_SCORE)
     lib_range, _ = _lib_date_note()
-    total_hits = _count_total(cond)   # 关键词全量命中数（前端显示真实总数）
+    total_hits = _count_total(cond)                        # 当前条件命中数（与结果同口径）
+    keyword_total = _count_total(cond, with_filters=False)  # 仅关键词命中（诊断对比）
 
     result = {
         "items": items_out,
@@ -1022,16 +1663,18 @@ def ai_search(query: str, limit: int = 120,
             "dropped_short": meta.get("dropped_short") or [],
             "budget_dropped": budget_dropped,
             "top_score": scored[0]["score"] if scored else 0,
+            "keyword_total": keyword_total,
             "batch_failures": score_diag["batch_failures"],
             "library_date_range": lib_range,
             "llm_translate_ok": llm_translate_ok,
             "llm_score_ok": score_diag["llm_score_ok"],
+            "score_mode": score_diag.get("mode", "legacy"),
             "semantic_enabled": bool(meta.get("semantic_enabled")),
             "semantic_added": meta.get("semantic_added", 0),
         },
     }
-    # 写入缓存（TTL 300s）
-    cache_set(ck, result, ttl=300)
+    # 写入缓存（TTL 600s，减少同 query 反复计算导致的排序抖动）
+    cache_set(ck, result, ttl=600)
     # 记录热门搜索（Redis sorted set，异步不阻塞主流程）
     _record_hot_search(query)
     return result

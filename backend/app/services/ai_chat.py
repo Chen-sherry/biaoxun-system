@@ -30,7 +30,9 @@ from typing import Any, Dict, List, Optional, Tuple
 from app.config import settings
 from app.redis_client import cache_get, cache_set, cache_key
 from app.services.llm import achat, achat_stream, LLMError
-from app.services.ai_search import ai_search, _ft_columns, build_ft_query
+from app.services.ai_search import (
+    ai_search, _ft_columns, build_ft_query, get_now_info, format_now_for_prompt,
+)
 from app.services import ai_setting_service as svc
 
 logger = logging.getLogger(__name__)
@@ -134,6 +136,18 @@ def _should_inject_context(intent: str, history: List[Dict[str, str]]) -> bool:
 # ================================================================== #
 
 TOOLS: List[Dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_current_time",
+            "description": "获取当前准确时间（Asia/Shanghai），包括日期、星期、时间、今天/昨天/明天的具体日期。"
+                           "当问题涉及「今天、明天、昨天、最近、本周、下周」等相对时间词但不确定具体日期时调用。",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+            },
+        },
+    },
     {
         "type": "function",
         "function": {
@@ -281,6 +295,8 @@ async def _exec_tool(name: str, args: Dict[str, Any],
                      results_acc: List[Dict[str, Any]]) -> Dict[str, Any]:
     """执行单个工具，返回给模型的 JSON 可序列化结果；检索结果同步收集给前端。"""
     try:
+        if name == "get_current_time":
+            return await asyncio.to_thread(get_now_info)
         if name == "search_bids":
             query = str(args.get("query") or "").strip()
             if not query:
@@ -289,6 +305,8 @@ async def _exec_tool(name: str, args: Dict[str, Any],
             # score_cap=24：对话场景只要 Top 几条，不必按检索页的 60 条打分（省 token）
             data = await asyncio.to_thread(ai_search, query, 10, 24)
             items = data.get("items") or []
+            # 对话场景最低门槛 60 分：ai_search 主流程已做过一层，这里再兜一层防漏网
+            items = [it for it in items if (it.get("score") or 0) >= 60]
             brief = [{
                 "id": it.get("id"),
                 "title": it.get("title"),
@@ -301,6 +319,16 @@ async def _exec_tool(name: str, args: Dict[str, Any],
                 if all(x.get("id") != b["id"] for x in results_acc):
                     results_acc.append(b)
             out: Dict[str, Any] = {"items": brief, "count": len(brief)}
+            # 给 AI 模型足够的信号：没有好结果时让它说"建议放宽条件"，不要硬说"给你找到"
+            if not brief:
+                diag = data.get("diagnostics") or {}
+                best_score = diag.get("top_score") or 0
+                out["no_good_match"] = True
+                out["best_score"] = best_score
+                out["suggestion"] = (
+                    f"库内没有找到完全符合的标讯（最高分仅 {best_score}）。"
+                    f"可以建议用户放宽条件，例如去掉某些限定词或扩大地区范围。"
+                )
             if data.get("total_hits") is not None:
                 out["total_hits"] = data.get("total_hits")
             return out
@@ -363,8 +391,9 @@ async def ai_chat(
          if m.get("role") == "user"), "")
     intent = classify_intent(last_user)
 
-    # ③ 系统提示词 + （可选）标讯上下文
+    # ③ 系统提示词 + 时间上下文（LLM 本身不知道当前日期，必须运行时注入）
     system = svc.get_prompt("prompt.chat_system", CHAT_SYSTEM_PROMPT)
+    system += "\n\n" + format_now_for_prompt()
     if inject_context and _should_inject_context(intent, history):
         system += "\n\n" + _get_context_snippet()
     llm_messages: List[Dict[str, Any]] = [{"role": "system", "content": system}]
@@ -527,8 +556,9 @@ async def ai_chat_stream(
          if m.get("role") == "user"), "")
     intent = classify_intent(last_user)
 
-    # ③ system + （可选）上下文
+    # ③ system + 时间上下文（LLM 本身不知道当前日期） + （可选）标讯上下文
     system = svc.get_prompt("prompt.chat_system", CHAT_SYSTEM_PROMPT)
+    system += "\n\n" + format_now_for_prompt()
     if inject_context and _should_inject_context(intent, history):
         # 包 to_thread 让同步 DB 查询不阻塞事件循环（含 TTL 缓存）
         ctx = await asyncio.to_thread(_get_context_snippet)
