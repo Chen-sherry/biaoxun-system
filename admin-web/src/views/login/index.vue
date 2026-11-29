@@ -23,7 +23,7 @@
           <h3>管理员登录</h3>
           <p>欢迎回来，请输入账号与密码</p>
         </div>
-        <el-form ref="formRef" :model="form" :rules="rules" label-width="0" size="large">
+        <el-form ref="formRef" :model="form" :rules="rules" label-width="0" size="large" @keyup.enter.prevent="handleLogin">
           <el-form-item prop="username">
             <el-input v-model="form.username" placeholder="用户名" :prefix-icon="User" />
           </el-form-item>

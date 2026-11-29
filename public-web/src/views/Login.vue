@@ -15,7 +15,7 @@
       <p class="sub">会员登录 · 享受智能检索、订阅推送、专属会员权益</p>
       <el-tabs v-model="tab" centered>
         <el-tab-pane label="登录" name="login">
-          <el-form :model="loginForm" :rules="rules" ref="loginRef" @submit.prevent="onLogin">
+          <el-form :model="loginForm" :rules="rules" ref="loginRef" @submit.prevent="onLogin" @keyup.enter.prevent="onLogin">
             <el-form-item prop="username">
               <el-input v-model="loginForm.username" placeholder="用户名" size="large" :prefix-icon="User" />
             </el-form-item>
@@ -27,7 +27,7 @@
           </el-form>
         </el-tab-pane>
         <el-tab-pane label="注册" name="register">
-          <el-form :model="regForm" :rules="rules" ref="regRef" @submit.prevent="onRegister">
+          <el-form :model="regForm" :rules="rules" ref="regRef" @submit.prevent="onRegister" @keyup.enter.prevent="onRegister">
             <el-form-item prop="username"><el-input v-model="regForm.username" placeholder="用户名" size="large" :prefix-icon="User" /></el-form-item>
             <el-form-item prop="password"><el-input v-model="regForm.password" type="password" placeholder="密码（≥6位）" size="large" show-password :prefix-icon="Lock" /></el-form-item>
             <el-form-item><el-input v-model="regForm.nickname" placeholder="昵称（可选）" size="large" /></el-form-item>

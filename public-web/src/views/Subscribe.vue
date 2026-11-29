@@ -151,7 +151,7 @@
 
     <!-- 新建/编辑弹窗 -->
     <el-dialog v-model="dialogVisible" :title="editing ? '编辑订阅' : '新建订阅'" width="520px">
-      <el-form :model="form" :rules="rules" ref="formRef" label-width="100px">
+      <el-form :model="form" :rules="rules" ref="formRef" label-width="100px" @keyup.enter.prevent="save">
         <el-form-item label="关键词" prop="keyword">
           <el-input v-model="form.keyword" placeholder="多个关键词用空格分隔" />
         </el-form-item>

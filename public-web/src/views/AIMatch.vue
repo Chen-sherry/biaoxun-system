@@ -289,6 +289,7 @@ async function doAiSearch() {
             showCancelButton: true,
             distinguishCancelAndClose: true,
             center: true,
+            customClass: 'binaoxun-msgbox-top',
           },
         )
         router.push(`/member?redirect=${rd}`)

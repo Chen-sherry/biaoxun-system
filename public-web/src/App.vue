@@ -29,3 +29,8 @@ import FloatTop from '@/components/FloatTop.vue'
 }
 .portal-main { flex: 1 0 auto; }
 </style>
+
+<!-- 会员弹窗提到最顶层，高于 AI 悬浮球 (z-index 2500) -->
+<style>
+.binaoxun-msgbox-top { z-index: 3000 !important; }
+</style>
