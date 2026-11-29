@@ -12,6 +12,11 @@
 4. 招采类型推断 procure_type（基于标题关键词）
 5. 客群推断 customer_group（基于 tenderee 关键词）
 6. 行业推断 industry_id（基于标题+内容关键词 → dict_industry）
+
+v2（2026-11-29）：
+- 方向 A：tenderee/winner_unit 加坏值黑名单 + 后缀门禁 + 排名词过滤
+- 方向 B：新增 HTML <table> 结构化解析器，优先于纯文本正则；解决 colspan 错位、
+  key/value 表格被压平后正则抓错列的问题
 """
 from __future__ import annotations
 
@@ -20,7 +25,7 @@ import re
 import sys
 import logging
 from datetime import datetime, date
-from typing import Optional
+from typing import Optional, Dict, Any
 
 import pymysql
 
@@ -169,6 +174,53 @@ def infer_notice_type_id(title: str, conn, content_text: str = "") -> Optional[i
         logger.warning("dict_notice_type 缺少类型「%s」，请补充字典数据", type_name)
         type_id = type_map.get(NOTICE_TYPE_FALLBACK) or next(iter(type_map.values()), None)
     return type_id
+
+
+# =====================================================
+# 原站类型 → 本地公告类型（2026-11-30）
+# 原站已经分好类的，直接采用；只有「更正/终止/流标/答疑」这类
+# 原站目录没细分的，才用标题关键词细分。
+# =====================================================
+
+# ccgp 目录名 → 字典类型名（"其他公告"目录不映射，留给标题推断更准）
+CCGP_CATEGORY_NOTICE_TYPE = {
+    "zygg_gkzb": "招标公告",
+    "zygg_zbgg": "中标公告",
+    "zygg_cjgg": "成交公告",
+    "dfgg_gkzb": "招标公告",
+    "dfgg_zbgg": "中标公告",
+    "dfgg_cjgg": "成交公告",
+    "dfgg_jzxcs": "竞争性磋商公告",
+    "dfgg_jzxtpgg": "竞争性谈判公告",
+    "dfgg_xjgg": "询价公告",
+    "dfgg_gzgg": "更正公告",
+}
+
+# gdgpo 列表请求的类型编码 → 字典类型名
+# 实测：00101 采购公告（子类 001011 等）、00102 中标（成交）结果公告（001021/001025/001026）
+GDGPO_NOTICE_TYPE_MAP = {
+    "00101": "招标公告",
+    "00102": "中标公告",
+}
+
+# 这四类原站目录不会细分，以标题关键词为准（如「XX招标公告」里其实是更正公告）
+_KEYWORD_OVERRIDE_TYPES = ("更正公告", "终止公告", "流标公告", "答疑澄清")
+
+
+def resolve_notice_type_name(source_type_name: Optional[str],
+                             title: str = "",
+                             content_text: str = "") -> str:
+    """原站类型优先；更正/终止/流标/答疑四类用关键词细分；都没有则关键词兜底。"""
+    kw_name = match_notice_type_name(title, content_text)
+    if kw_name in _KEYWORD_OVERRIDE_TYPES:
+        return kw_name
+    return source_type_name or kw_name
+
+
+def notice_type_id_by_name(conn, type_name: Optional[str]) -> Optional[int]:
+    if not type_name:
+        return None
+    return _load_notice_type_map(conn).get(type_name)
 
 
 # =====================================================
@@ -608,6 +660,267 @@ def is_result_notice(title: str, text: str = "") -> bool:
 # 成交金额下限：低于此值基本都是标书费/工本费误抓
 _MIN_WIN_AMOUNT = 1000
 
+# ============================================================
+# 方向 B（2026-11-29）：HTML <table> 结构化解析器
+# ============================================================
+
+# 表格 key 列 → 标准字段名映射
+_TABLE_KEY_MAP: Dict[str, str] = {
+    # 采购人/招标人
+    "招标人": "tenderee", "招标单位": "tenderee", "采购人": "tenderee",
+    "采购单位": "tenderee", "项目业主": "tenderee", "发包人": "tenderee",
+    "需求单位": "tenderee", "采购人名称": "tenderee", "招标人名称": "tenderee",
+    # 代理
+    "代理机构": "agency", "招标代理": "agency", "采购代理": "agency",
+    "招标代理机构": "agency",
+    # 项目编号
+    "项目编号": "project_code", "招标编号": "project_code", "采购编号": "project_code",
+    "项目代码": "project_code",
+    # 预算/金额
+    "预算金额": "budget", "项目预算": "budget", "采购预算": "budget",
+    "总投资": "budget", "项目金额": "budget", "最高限价": "budget",
+    # 中标人（两列表格 key 形式）
+    "中标人": "winner_unit", "中标单位": "winner_unit", "中标供应商": "winner_unit",
+    "成交人": "winner_unit", "成交单位": "winner_unit", "成交供应商": "winner_unit",
+    "竞得人": "winner_unit", "受让方": "winner_unit", "竞得方": "winner_unit",
+    "供应商名称": "winner_unit", "中标单位名称": "winner_unit",
+    # 中标金额（两列表格 key 形式）
+    "中标价": "win_amount", "中标金额": "win_amount", "成交价": "win_amount",
+    "成交金额": "win_amount", "出让价": "win_amount", "竞得价": "win_amount",
+    # 地区
+    "项目所在地": "region_code", "建设地点": "region_code", "行政区域": "region_code",
+}
+
+# 表头列名 → 标准字段（多列表格的表头行）
+_TABLE_HEADER_MAP: Dict[str, str] = {
+    "中标人名称": "winner_unit", "中标供应商名称": "winner_unit",
+    "成交人名称": "winner_unit", "成交供应商名称": "winner_unit",
+    # gdgpo（广东）结果公告固定三列表头：供应商名称 | 供应商地址 | 中标（成交）金额
+    # 注：「中标（成交）金额」经 _strip_prefix_keys 去括号后 = 中标金额，已命中
+    "供应商名称": "winner_unit", "中标单位名称": "winner_unit",
+    "中标价": "win_amount", "中标金额": "win_amount", "中标价(元)": "win_amount",
+    "成交价": "win_amount", "成交价(元)": "win_amount",
+    "成交金额": "win_amount", "成交总价": "win_amount",
+}
+
+
+def _strip_prefix_keys(text: str) -> str:
+    """去掉括号里的元信息前缀，如（招标人、招标代理公司、监督部门）"""
+    return re.sub(r"[（(][^）)]*[）)]", "", text).strip()
+
+
+def _normalize_cell_text(cell_text: str) -> str:
+    """清洗单元格文本"""
+    s = (cell_text or "").strip()
+    # 合并内部多余空白
+    s = re.sub(r"\s+", " ", s)
+    return s
+
+
+def _parse_table_grid(table) -> list[list[str]]:
+    """把 BeautifulSoup <table> 展平成二维文本矩阵。
+
+    colspan 会按空串占位展开，保证同一表格内各行的列索引对齐
+    （典型 ggzy 表格：「招标人 | <空 colspan=2> | 联系电话 | 189****3003」）。
+    rowspan 暂不展开（只影响纵向合并的标题行，不影响 key/value 定位）。
+    """
+    rows_html = table.find_all("tr")
+    if not rows_html:
+        return []
+
+    grid: list[list[str]] = []
+    for tr in rows_html:
+        cells = tr.find_all(["td", "th"], recursive=False)
+        row_vals: list[str] = []
+        for c in cells:
+            txt = _normalize_cell_text(c.get_text(" ", strip=True))
+            try:
+                span_c = int(c.get("colspan") or 1)
+            except (TypeError, ValueError):
+                span_c = 1
+            row_vals.append(txt)
+            # colspan 占位：后续列用空串补齐，保持列索引对齐
+            row_vals.extend([""] * (span_c - 1))
+        grid.append(row_vals)
+    return grid
+
+
+def _extract_from_kv_table(grid: list[list[str]]) -> Dict[str, Any]:
+    """「key | value」表格提取。
+
+    不依赖固定列位：逐行扫描，凡 cell[i] 命中 _TABLE_KEY_MAP 且 cell[i+1] 非空
+    就取值为该字段。可同时处理两列表格（key|value）和四列错位表格
+    （key|空|key|value，colspan 已展开）。
+    """
+    out: Dict[str, Any] = {}
+    if not grid:
+        return out
+
+    for row in grid:
+        for i in range(len(row) - 1):
+            k = _strip_prefix_keys(row[i])
+            v = row[i + 1].strip()
+            if not k or not v:
+                continue
+            f = _TABLE_KEY_MAP.get(k)
+            if f and f not in out:
+                out[f] = v
+    return out
+
+
+def _extract_from_header_table(grid: list[list[str]]) -> Dict[str, Any]:
+    """「表头行 + 数据行」多列表格解析。典型中标人信息表格：
+      标段号 | 排序 | 中标人名称 | 联合体成员单位 | 中标价(元)
+      001    | 第1名| 甘肃远厦... | 无            | 32988052.790000
+    表头行不一定在第 0 行（上方常有「发布日期」等合并单元格行），
+    因此逐行探测：命中 >=2 个已知列名且含中标人列的，才视为表头。
+    """
+    out: Dict[str, Any] = {}
+    if len(grid) < 2:
+        return out
+
+    for hi in range(len(grid) - 1):
+        header = [c.strip() for c in grid[hi]]
+        col_map: Dict[int, str] = {}
+        for i, h in enumerate(header):
+            h_clean = _strip_prefix_keys(h)
+            if h_clean in _TABLE_HEADER_MAP:
+                col_map[i] = _TABLE_HEADER_MAP[h_clean]
+            elif h_clean in _TABLE_KEY_MAP:
+                col_map[i] = _TABLE_KEY_MAP[h_clean]
+        # 必须是「多列」且包含中标人列，否则是普通 kv 表（交给 _extract_from_kv_table）
+        if len(col_map) < 2 or "winner_unit" not in col_map.values():
+            continue
+
+        for row in grid[hi + 1:]:
+            row_clean = [c.strip() for c in row]
+            if not any(row_clean):
+                continue
+            for i, f in col_map.items():
+                if i >= len(row_clean) or not row_clean[i]:
+                    continue
+                if f == "winner_unit":
+                    v = row_clean[i]
+                    if _WINNER_RANK_BAD.match(v):
+                        continue
+                    if not any(s in v for s in _COMPANY_SUFFIX):
+                        continue
+                    out["winner_unit"] = v
+                elif f == "win_amount":
+                    # 金额单元格可能带单位（「3,987,000.00元」/「398.7万元」）
+                    mm = re.match(r"\s*([\d,]+\.?\d*)\s*(亿元|万元|元)?", row_clean[i])
+                    if not mm:
+                        continue
+                    try:
+                        v = float(mm.group(1).replace(",", ""))
+                    except ValueError:
+                        continue
+                    _u = mm.group(2)
+                    if _u == "亿元":
+                        v *= 1e8
+                    elif _u in ("万元", "万"):
+                        v *= 1e4
+                    if v >= _MIN_WIN_AMOUNT:
+                        out["win_amount"] = v
+                else:
+                    out[f] = row_clean[i]
+            if "winner_unit" in out:
+                return out  # 取第一条有效数据即可
+    return out
+
+
+def parse_html_tables(html: str) -> Dict[str, Any]:
+    """从 HTML 里所有 <table> 尝试提取字段（tenderee / winner_unit / win_amount /
+    project_code / budget），返回 dict。多表合并，后者覆盖前者。
+
+    优先顺序：
+      1. header table（有表头的多列表格，中标人信息类）
+      2. kv table（key|value 两列表格，项目信息类）
+    """
+    if not html or "<table" not in html.lower():
+        return {}
+    try:
+        from bs4 import BeautifulSoup
+    except ImportError:
+        return {}
+
+    out: Dict[str, Any] = {}
+    try:
+        soup = BeautifulSoup(html, "html.parser")
+    except Exception:
+        return {}
+
+    for table in soup.find_all("table"):
+        grid = _parse_table_grid(table)
+        if not grid:
+            continue
+        # header table 优先（中标人名称 + 金额），其次 kv table
+        h = _extract_from_header_table(grid)
+        for k, v in h.items():
+            if k not in out:
+                out[k] = v
+        kv = _extract_from_kv_table(grid)
+        for k, v in kv.items():
+            if k not in out:
+                out[k] = v
+
+    # 金额清洗：纯数字 → 当元（_extract_from_header_table 已折好）
+    # 这里补：字符串里有单位的 → 统一折算；不是数字就直接丢弃（防「中标金额=货物招标」）
+    if "win_amount" in out and isinstance(out["win_amount"], str):
+        m = re.match(r"\s*([\d,]+\.?\d*)\s*(亿元|万元|元)?", out["win_amount"])
+        ok = False
+        if m:
+            try:
+                v = float(m.group(1).replace(",", ""))
+                u = m.group(2)
+                if u == "亿元":
+                    v *= 1e8
+                elif u in ("万元", "万"):
+                    v *= 1e4
+                if v >= _MIN_WIN_AMOUNT:
+                    out["win_amount"] = v
+                    ok = True
+            except ValueError:
+                ok = False
+        if not ok:
+            out.pop("win_amount", None)
+    if "budget" in out and isinstance(out["budget"], str):
+        # 预算保留原字符串（extract_budget 也是返回原串）
+        pass
+
+    # 有效性二次过滤
+    for f in ("tenderee",):
+        v = out.get(f)
+        if v and isinstance(v, str):
+            v = v.strip()
+            if v.startswith(_TENDEREE_BAD_PREFIX):
+                out.pop(f, None)
+            elif not any(s in v for s in _TENDEREE_VALID_SUFFIX):
+                out.pop(f, None)
+            elif len(v) < 2 or len(v) > 60:
+                out.pop(f, None)
+    for f in ("winner_unit",):
+        v = out.get(f)
+        if v and isinstance(v, str):
+            v = v.strip()
+            # 去掉「（联合体成员：A、B）」这类尾巴，只保留主中标人
+            v = re.split(r"[（(]\s*联合体", v)[0].strip()
+            if _WINNER_RANK_BAD.match(v):
+                out.pop(f, None)
+            elif not any(s in v for s in _COMPANY_SUFFIX):
+                out.pop(f, None)
+            elif len(v) > 60:
+                out[f] = v[:60]
+            else:
+                out[f] = v
+
+    return out
+
+
+# ============================================================
+# extract_fields_from_text（方向 B 改造：先 table 后 regex）
+# ============================================================
+
 # 浙江/江苏式中标候选人表格（表格被转成逐行文本）：
 #   上海建工四建集团有限公司\n148,673,631.00元\n530天
 # 表头（投标报价/工期）与数据分行，_WINNER_AMOUNT_RES 的邻接正则抓不到，单独解析
@@ -619,6 +932,9 @@ def extract_candidate_table(text: str) -> dict:
     """候选人公示表格解析：第一候选人名称 + 投标报价（元）
 
     仅在中标候选人/投标报价语境下启用，返回 {"winner_unit":..,"win_amount":..}（可部分）
+
+    v2（2026-11-29）：winner_unit 加排名词/公司后缀双重门禁，避免把「第1名」这类
+    排序列内容当成中标人名称。
     """
     if not text or ("中标候选人" not in text and "投标报价" not in text):
         return {}
@@ -627,6 +943,11 @@ def extract_candidate_table(text: str) -> dict:
         if not name or len(name) < 4 or name in _WINNER_UNIT_BAD:
             continue
         if any(w in name for w in ("投标人", "中标候选人", "序号", "报价", "工期")):
+            continue
+        # v2：排名词/公司后缀门禁
+        if _WINNER_RANK_BAD.match(name):
+            continue
+        if not any(s in name for s in _COMPANY_SUFFIX):
             continue
         try:
             val = float(m.group(2).replace(",", ""))
@@ -734,13 +1055,55 @@ _TENDEREE_BAD_PREFIX = (
     "本项目", "该项目", "根据", "按照", "受",
     # 采购人格子为空时抓到的相邻标签（「需求单位： 需求单位地址：…」）
     "需求单位", "采购单位", "地址", "邮编",
+    # 表格首列时间/序号类（常见 bad case：「招标人」列空着，正则吞到「发布日期：2026年…」）
+    "发布日期", "公告日期", "开标时间", "开标日期", "提交时间", "截止时间",
+    "报名时间", "获取时间", "质疑时间", "招标编号", "采购编号", "序号", "标段号",
 )
+
+# 单位名有效后缀（机构类型词）；值不命中 → 大概率是坏值
+# 只收「机构类型」词，不收业务词（建设/工程/科技/服务…），否则
+# 「广州市艺术中学采购人地址」这类脏值会因为含「采购」而被误判为有效。
+_TENDEREE_VALID_SUFFIX = (
+    "有限公司", "有限责任公司", "股份有限公司", "集团公司", "集团",
+    "分公司", "总公司", "公司", "厂", "中心", "研究院", "研究所", "设计院",
+    "医院", "学校", "大学", "学院", "中学", "小学", "幼儿园", "馆", "站",
+    "局", "厅", "部", "委", "办", "处", "科", "所", "院",
+    "政府", "办公室", "委员会", "党委", "工会", "支队", "大队", "总队",
+    "联合会", "协会", "商会", "事务所", "工作室", "合作社", "农场", "林场",
+    "银行", "支行", "分行", "社", "署", "监狱", "看守所",
+)
+
+# 采集/招投标专属标签词：值里一旦出现说明已越过单元格边界，需截断
+_TENDEREE_LABEL_STOP_RE = re.compile(
+    r"(?:采购人|采购单位|招标人|招标单位|项目业主|发包人|需求单位|"
+    r"代理机构|招标代理|采购代理|联系人|联系电话|联系方式|电话|传真|"
+    r"邮编|邮政编码|邮箱|电子邮箱|地址|办公地址|"
+    r"项目名称|项目编号|标段名称|标段编号|预算|最高限价)")
+
+# 公司后缀：winner_unit 必须命中一个（且禁止包含「第X名/候选人」这类排名词）
+_COMPANY_SUFFIX = (
+    "有限公司", "有限责任公司", "集团公司", "股份有限公司", "集团",
+    "分公司", "总公司", "厂", "事务所", "中心", "研究院", "研究所",
+    "设计院", "工作室", "合作社", "农场", "林场", "公司",
+)
+
+# 中标单位绝对不能是这些（排名词/通用词）
+_WINNER_RANK_BAD = re.compile(
+    r"^(?:第?\s*[一二三四五六七八九十\d]+\s*名|第\s*\d+\s*名|候选人|中标候选人|"
+    r"中标人|中标单位|中标供应商|成交人|成交单位|成交供应商|联合体成员|联合体|"
+    r"投标人|投标单位|排序|标段号|项目编号|项目名称|中标价|中标金额|"
+    r"中标结果|成交结果|中标公告|成交公告|招标公告|采购公告|"
+    r"中标候选人公示|候选人公示|评标结果公示|"
+    r"联合体成员单位|联合体牵头人|联合投标)")
 
 
 def extract_tenderee(text: str) -> Optional[str]:
     """从正文提取招标人/采购人（仅用于补空字段）。
     表格文本里值后面常跟着 联系方式/招标代理 等相邻单元格，需截断；
     采购人格子为空时会抓到「项目名称：XX」等相邻列，需按前缀跳过。
+
+    v2（2026-11-29）：加后缀门禁——单位名必须命中 _TENDEREE_VALID_SUFFIX
+    否则不是有效单位名（典型 bad case：值是「发布日期：2026年…」这种相邻列词）。
     """
     for rx in _TENDEREE_RES:
         m = rx.search(text)
@@ -753,17 +1116,17 @@ def extract_tenderee(text: str) -> Optional[str]:
                 v = v[:min(cuts)]
             if v.startswith(_TENDEREE_BAD_PREFIX):
                 continue
-            for stop in ("联系方式", "联系人", "联系电话", "电话", "邮箱",
-                         "招标代理", "代理机构", "采购代理",
-                         "项目名称", "项目编号", "标段名称", "标段编号"):
-                i = v.find(stop)
-                if i > 0:
-                    v = v[:i]
+            # 值吞到相邻单元格/下一个标签时截断（标签词取第一次出现的位置）
+            cut = _TENDEREE_LABEL_STOP_RE.search(v)
+            if cut and cut.start() > 0:
+                v = v[:cut.start()]
             v = v.strip().strip("：:　 ")
             if v.startswith(_TENDEREE_BAD_PREFIX):
                 continue
             if 2 <= len(v) <= 60:
-                return v
+                # 后缀门禁：有效单位名必须命中一个已知机构类型后缀；没命中 → 大概率是坏值
+                if any(s in v for s in _TENDEREE_VALID_SUFFIX):
+                    return v
     return None
 
 
@@ -792,7 +1155,13 @@ def extract_budget(text: str) -> Optional[str]:
 def extract_winner(text: str) -> dict:
     """提取结果类字段：中标单位、中标金额（元）。
     仅用于补空字段；标签与值同行/压平后相邻均可匹配。
-    返回只含确实提取到的键。"""
+    返回只含确实提取到的键。
+
+    v2（2026-11-29）：winner_unit 加两层门禁
+      1. 排名/标签词黑名单（「第1名 / 候选人 / 中标人 / 排序」这类）
+      2. 公司后缀门禁（必须命中 _COMPANY_SUFFIX）—— 纯匹配到无效值就丢弃
+         让调用方走下一个数据源（table 解析 / AI 兜底）
+    """
     out: dict = {}
     flat = re.sub(r"\s+", " ", text or "")
     for rx in _WINNER_UNIT_RES:
@@ -807,8 +1176,13 @@ def extract_winner(text: str) -> dict:
                     v = v[:i]
             v = v.strip()
             if v and v not in _WINNER_UNIT_BAD and 2 <= len(v) <= 60:
-                out["winner_unit"] = v
-                break
+                # v2 门禁 1：排名/标签词 → 丢弃
+                if _WINNER_RANK_BAD.match(v):
+                    continue
+                # v2 门禁 2：必须命中公司后缀
+                if any(s in v for s in _COMPANY_SUFFIX):
+                    out["winner_unit"] = v
+                    break
     for rx in _WINNER_AMOUNT_RES:
         m = rx.search(flat)
         if m:
@@ -840,6 +1214,25 @@ def extract_winner(text: str) -> dict:
                 val = val * (100000000 if m.group(1) == "亿元" else 10000)
                 if val >= _MIN_WIN_AMOUNT:
                     out["win_amount"] = val
+    # v2：纯数字金额兜底（「中标价(元) 32988052.790000」—— 标签里的单位被正则吃掉
+    # 正文里直接跟纯数字）
+    if not out.get("win_amount"):
+        for rx in (
+            re.compile(r"(?:中标|成交|中选)(?:价|金额|报价)\s*(?:[（(][^）)]*[）)])?"
+                       r"\s*[：:为约]?\s*([\d,]+\.\d{4,}|[\d,]+\.\d+|[\d,]+)\s*$",
+                       re.MULTILINE),
+            re.compile(r"(?:中标价|成交价|出让价|竞得价)\s*[（(]\s*元\s*[）)]\s*[：:为约]?\s*"
+                       r"([\d,]+\.\d{4,}|[\d,]+\.\d+|[\d,]+)"),
+        ):
+            m = rx.search(flat)
+            if m:
+                try:
+                    val = float(m.group(1).replace(",", ""))
+                except ValueError:
+                    continue
+                if val >= _MIN_WIN_AMOUNT:
+                    out["win_amount"] = val
+                    break
     return out
 
 
@@ -864,47 +1257,75 @@ def parse_budget_wan(s: Optional[str]) -> Optional[float]:
 
 
 def extract_fields_from_text(title: str, text: str, conn=None,
-                             current: Optional[dict] = None) -> dict:
+                             current: Optional[dict] = None,
+                             html_content: Optional[str] = None) -> dict:
     """从正文一次性提取所有可补字段，只返回**当前为空**的字段新值。
     current: {"deadline","project_code","region_code","tenderee","budget"} 现值（缺省视为全空）
     爬虫入库与补抓脚本共用；conn 供地区字典查询（可空，空则不提地区）。
+
+    html_content（2026-11-29 方向 B）：传入原始 HTML 时，先用 <table> 结构化解析
+    （能正确处理 colspan 错位、表头单位、排名列），表格没覆盖的字段再走纯文本正则。
     """
     cur = current or {}
     flat = re.sub(r"\s+", " ", text or "")
     out: dict = {}
+
+    # 方向 B：HTML 表格结构化提取（比纯文本正则可靠，优先使用）
+    tbl: Dict[str, Any] = {}
+    if html_content and "<table" in html_content.lower():
+        try:
+            tbl = parse_html_tables(html_content)
+        except Exception:
+            logger.debug("parse_html_tables failed", exc_info=True)
+            tbl = {}
 
     if cur.get("deadline") is None:
         dl = extract_deadline(flat)
         if dl:
             out["deadline"] = dl
     if not cur.get("project_code"):
-        # 标题也参与：「XX采购项目（项目编号JXLH2026-LN-XC006）」编号只在标题里
-        pc = extract_project_code((title or "") + " " + flat)
-        if pc:
-            out["project_code"] = pc
+        if tbl.get("project_code"):
+            out["project_code"] = tbl["project_code"]
+        else:
+            # 标题也参与：「XX采购项目（项目编号JXLH2026-LN-XC006）」编号只在标题里
+            pc = extract_project_code((title or "") + " " + flat)
+            if pc:
+                out["project_code"] = pc
     if not cur.get("tenderee"):
-        td = extract_tenderee(flat)
-        if td:
-            out["tenderee"] = td
+        if tbl.get("tenderee"):
+            out["tenderee"] = tbl["tenderee"]
+        else:
+            td = extract_tenderee(flat)
+            if td:
+                out["tenderee"] = td
     if not cur.get("budget"):
-        bg = extract_budget(flat)
-        if bg:
-            out["budget"] = bg
+        if tbl.get("budget"):
+            out["budget"] = tbl["budget"]
+        else:
+            bg = extract_budget(flat)
+            if bg:
+                out["budget"] = bg
     # 结果类字段：中标单位/中标金额（只属于结果类公告；招标公告不提取）
-    if (not cur.get("winner_unit") or not cur.get("win_amount")) \
-            and is_result_notice(title, text):
-        win = extract_winner(flat)
-        if not cur.get("winner_unit") and win.get("winner_unit"):
-            out["winner_unit"] = win["winner_unit"]
-        if not cur.get("win_amount") and win.get("win_amount"):
-            out["win_amount"] = win["win_amount"]
-        # 候选人表格兜底（浙江/江苏式分行表格，flat 已丢换行，用原文）
-        if not (cur.get("winner_unit") and cur.get("win_amount")):
-            tab = extract_candidate_table(text or "")
-            if not cur.get("winner_unit") and not out.get("winner_unit") and tab.get("winner_unit"):
-                out["winner_unit"] = tab["winner_unit"]
-            if not cur.get("win_amount") and not out.get("win_amount") and tab.get("win_amount"):
-                out["win_amount"] = tab["win_amount"]
+    # 表格里出现「中标人名称/中标价」本身就是结果类强信号，不走标题门禁
+    if not cur.get("winner_unit") or not cur.get("win_amount"):
+        tbl_has_winner = bool(tbl.get("winner_unit") or tbl.get("win_amount"))
+        if tbl_has_winner or is_result_notice(title, text):
+            if not cur.get("winner_unit") and tbl.get("winner_unit"):
+                out["winner_unit"] = tbl["winner_unit"]
+            if not cur.get("win_amount") and tbl.get("win_amount"):
+                out["win_amount"] = tbl["win_amount"]
+            win = extract_winner(flat)
+            if not cur.get("winner_unit") and not out.get("winner_unit") and win.get("winner_unit"):
+                out["winner_unit"] = win["winner_unit"]
+            if not cur.get("win_amount") and not out.get("win_amount") and win.get("win_amount"):
+                out["win_amount"] = win["win_amount"]
+            # 候选人表格兜底（浙江/江苏式分行表格，flat 已丢换行，用原文）
+            if not (cur.get("winner_unit") and cur.get("win_amount")):
+                tab = extract_candidate_table(text or "")
+                if not cur.get("winner_unit") and not out.get("winner_unit") and tab.get("winner_unit"):
+                    out["winner_unit"] = tab["winner_unit"]
+                if not cur.get("win_amount") and not out.get("win_amount") and tab.get("win_amount"):
+                    out["win_amount"] = tab["win_amount"]
     # 地区：正文标签没写时，用正文里出现的市/省名反查 dict_region（只填空值）
     if (not cur.get("region_code") or cur.get("region_code") == "-1") and conn is not None:
         try:

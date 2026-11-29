@@ -37,12 +37,13 @@ W_TOPIC, W_REGION, W_TYPE, W_TIME = 40, 25, 20, 15
 # 语义向量召回
 SEMANTIC_TOPN = 60        # 每次语义召回的 TopN（与关键词候选求并集）
 SEMANTIC_MIN_SIM = 0.32   # 语义召回最低余弦相似度
+NEG_SIM_THRESHOLD = 0.58  # 否定意图的语义相似度阈值（实测：0.55 误伤 2.6%，0.60 仅 0.25%）
 CANDIDATE_LIMIT = 200  # 召回池上限（DB 粗筛）—— 扩大召回范围
 SCORE_CAP = 100        # 默认送 LLM 打分的候选上限 —— 扩大 LLM 打分范围
 MIN_CANDIDATES = 40    # 单层召回不足此数则继续放宽并累积合并（避免首层非空即停导致召回过少）
 FALLBACK_MIN_SCORE = 40  # 兜底展示的分数线：最高分低于此值视为真无关，返回空态而非垃圾
-SCORING_CHUNK = 25     # 每次打分调用的候选批量 —— 减小批次提高并行度
-SCORE_WORKERS = 4      # 打分批次并行度 —— 提高并行度
+SCORING_CHUNK = 50     # 每次打分调用的候选批量 —— 批大→调用次数减半，省 token
+SCORE_WORKERS = 2      # 打分批次并行度 —— 降并发，减少 API 瞬时爆击
 
 FT_INDEX_CACHE_S = 300   # FULLTEXT 索引存在性探测缓存
 LIB_DATE_CACHE_S = 600   # 库内日期范围缓存
@@ -282,10 +283,43 @@ def _expand_region_aliases(query: str, cond: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _fallback_keywords(query: str) -> List[str]:
-    """LLM 不可用时的粗暴分词：按标点/空白拆 + 提取 2 字以上片段。"""
-    parts = re.split(r"[,，、。.\s]+", query)
-    kws = [p.strip() for p in parts if len(p.strip()) >= 2]
-    return kws[:6] or ([query.strip()] if query.strip() else [])
+    """LLM 不可用时的中文分词（零依赖）：
+    - 先按标点/空白拆句
+    - 每个片段用双字滑窗（"医院信息化建设" → 医院/信息/化建/建设）
+    - 再剥掉过于泛化的 1 字词尾（"化"、"设"、"的"…）
+    - 去重保序，最多 8 个
+    这样 LLM 挂了后 "医院信息化建设" 不会整串卡死关键词匹配。"""
+    parts = re.split(r"[,，、。.\s（）()\[\]【】]+", query or "")
+    out: List[str] = []
+    seen: set = set()
+    _GENERIC = {"化", "设", "建", "的", "和", "及", "与", "或", "等", "类", "项目", "工程", "服务", "采购", "建设"}
+    for p in parts:
+        p = p.strip()
+        if len(p) < 2:
+            continue
+        out.append(p)          # 先把整片段加进去（"珠三角消防工程"）
+        seen.add(p)
+        # 2-4 字滑窗
+        for ln in (3, 4, 2):
+            for i in range(0, len(p) - ln + 1):
+                seg = p[i:i + ln]
+                if seg in seen or seg in _GENERIC:
+                    continue
+                # 段尾是泛化字就去掉（"信息化"→保留，"化建"→去掉"化"）
+                if ln >= 3 and seg[-1] in _GENERIC and seg[:-1] not in seen and len(seg[:-1]) >= 2:
+                    continue
+                seen.add(seg)
+                out.append(seg)
+        # 剥掉整片段里的常见尾缀后保留（"医院信息化建设" → 剥掉"建设" → "医院信息化"）
+        for suf in ("建设", "工程项目", "项目", "工程", "服务", "采购", "招标", "投标"):
+            if p.endswith(suf):
+                stem = p[:-len(suf)]
+                if len(stem) >= 2 and stem not in seen:
+                    seen.add(stem)
+                    out.append(stem)
+    # 过滤单泛化字
+    out = [w for w in out if w not in _GENERIC]
+    return out[:8] or ([query.strip()] if query.strip() else [])
 
 
 def _default_cond(query: str) -> Dict[str, Any]:
@@ -802,6 +836,36 @@ def _augment_with_semantic(candidates: List[Dict[str, Any]], cond: Dict[str, Any
     for r in extra:
         r["_sim"] = sim_by_id.get(r["id"], 0.0)
     return candidates + extra, {"semantic_enabled": True, "semantic_added": len(extra)}
+
+
+def _negative_semantic_filter(items: List[Dict[str, Any]],
+                              cond: Optional[Dict[str, Any]]
+                              ) -> Tuple[List[Dict[str, Any]], int]:
+    """否定意图的语义过滤（#8）：exclude_keywords 的字面命中已由 SQL LIKE 拦掉，
+    这里再用向量相似度捞出「字面不同、语义同类」的项（如"不要培训"→ 实训基地/职业院校课程）。
+    只对用户明确说了"不要/排除"时生效；向量不可用时静默跳过。"""
+    exc = [str(w).strip() for w in ((cond or {}).get("exclude_keywords") or [])
+           if str(w).strip()][:2]
+    if not exc or not items:
+        return items, 0
+    try:
+        from app.services import embedding_service as emb
+    except Exception:  # noqa: BLE001
+        return items, 0
+    ids = [it["id"] for it in items]
+    bad: set = set()
+    for w in exc:
+        try:
+            sims = emb.similarity_to_text(w, ids)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[ai_search] 否定语义过滤失败（{w}）: {e}")
+            continue
+        bad.update(bid for bid, s in sims.items() if s >= NEG_SIM_THRESHOLD)
+    if not bad:
+        return items, 0
+    kept = [it for it in items if it["id"] not in bad]
+    logger.info(f"[ai_search] 否定语义过滤: 剔除 {len(items) - len(kept)} 条（{exc}）")
+    return kept, len(items) - len(kept)
 
 
 def _dedup_by_title_prefix(items: List[Dict[str, Any]],
@@ -1357,10 +1421,13 @@ def _rule_type_score(cond: Optional[Dict[str, Any]], notice_type: Any,
 
 def _rule_topic_score(query: str, cond: Optional[Dict[str, Any]],
                       cand: Dict[str, Any]) -> int:
-    """主题维度规则打分：核心关键词命中的加权分（60%）+ 向量相似度（40%）。
-    - 只用 cond.keywords 作「主题核心词」；synonyms 里的地区展开词（广东/广西…）
-      只用于召回，不算主题命中，否则"广东XX培训"这类只沾地名的公告会被误判相关。
-    - 无向量时退化为纯关键词命中。"""
+    """主题维度规则打分：关键词命中 + 向量相似度动态融合。
+
+    核心设计：关键词可信（kw≥50）时为主导 60:40；关键词一般（20-49）时各半；
+    关键词很弱（<20）时向量拉主导 20:80——兜底场景（LLM 挂了，fallback_keywords 滑窗
+    出来的词通常只弱命中 body）靠向量把分拉上去。
+
+    纯语义命中（kw=0）门槛 65 比原 70 稍松：兜底时向量是唯一信号，过严会全空。"""
     if cond:
         core = [str(k) for k in (cond.get("keywords") or []) if len(str(k)) >= 2][:12]
         syn = [str(k) for k in (cond.get("synonyms") or []) if len(str(k)) >= 2][:12]
@@ -1388,10 +1455,18 @@ def _rule_topic_score(query: str, cond: Optional[Dict[str, Any]],
         try:
             sim_score = int(round(max(0.0, min(1.0, float(sim))) * 100))
             if kw_score == 0:
-                # 纯语义命中（关键词 0）：语义 ≥ 70 才给基础分，否则视为噪声丢弃
-                return sim_score if sim_score >= 70 else 0
-            # 关键词为主；语义只在其更高时抬分，不压低已命中的关键词分
-            return min(100, max(kw_score, int(round(kw_score * 0.6 + sim_score * 0.4))))
+                # 纯语义命中（关键词 0）：门槛 65 比原 70 松（兜底时向量是唯一信号）
+                return sim_score if sim_score >= 65 else 0
+            # 动态权重：关键词越强越信关键词，关键词越弱越靠向量兜底
+            if kw_score >= 50:
+                w_kw, w_sim = 0.6, 0.4
+            elif kw_score >= 20:
+                w_kw, w_sim = 0.5, 0.5
+            else:
+                w_kw, w_sim = 0.2, 0.8   # kw<20 时向量拉主导，兜底关键！
+            fused = kw_score * w_kw + sim_score * w_sim
+            # 融合后分不低于 kw_score（不压低关键词已经命中的公告）
+            return min(100, max(kw_score, int(round(fused))))
         except (TypeError, ValueError):
             pass
     return kw_score
@@ -1629,14 +1704,21 @@ def ai_search(query: str, limit: int = 120,
         if strict:
             scored = strict
     scored = _dedup_by_project(scored)   # 同一项目多条公告合并（招标/中标/更正）
+    # 否定意图的语义过滤（字面已由 SQL 拦掉，这里捞语义同类的"培训/实训"等）
+    scored, neg_dropped = _negative_semantic_filter(scored, cond)
 
-    if scored and scored[0]["score"] < MID_SCORE:
-        # 全量候选最高分都不到 60 → 没有一条像样的，直接空态，不推垃圾充数
+    # 兜底模式（LLM 全挂）时门槛降两档：规则兜底全压 topic，分数段通常 50~55
+    display_min = MID_SCORE
+    if score_diag.get("mode") == "rule":
+        display_min = 53
+
+    if scored and scored[0]["score"] < display_min:
+        # 全量候选最高分都不到门槛 → 没有一条像样的，直接空态，不推垃圾充数
         items_out: List[Dict[str, Any]] = []
         fallback_used = True     # 语义：兜底已启用且没有好结果
     else:
-        # 有 >=60 的好结果：只取 >=60 的项，宁缺毋滥
-        items_out = [s for s in scored if s["score"] >= MID_SCORE][:limit]
+        # 有 >= 门槛的好结果：只取 >= 门槛的项，宁缺毋滥
+        items_out = [s for s in scored if s["score"] >= display_min][:limit]
         fallback_used = scored[0]["score"] < HIGH_SCORE  # 有好结果但没达到高度相关档
     for _it in items_out:      # 不把内部字段 _sim 暴露给前端
         _it.pop("_sim", None)
@@ -1671,6 +1753,7 @@ def ai_search(query: str, limit: int = 120,
             "score_mode": score_diag.get("mode", "legacy"),
             "semantic_enabled": bool(meta.get("semantic_enabled")),
             "semantic_added": meta.get("semantic_added", 0),
+            "neg_dropped": neg_dropped,
         },
     }
     # 写入缓存（TTL 600s，减少同 query 反复计算导致的排序抖动）

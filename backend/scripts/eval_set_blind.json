@@ -1,0 +1,15 @@
+{
+  "description": "blind 盲测集：领域与 dev/holdout 完全不重叠，调参全程未查看，只用于最终一次性验证泛化效果。",
+  "cases": [
+    {"query": "路灯照明改造工程", "topic_keywords": ["路灯", "照明"], "region_prefixes": []},
+    {"query": "办公家具采购项目", "topic_keywords": ["家具"], "region_prefixes": []},
+    {"query": "燃气管道改造工程", "topic_keywords": ["燃气", "天然气"], "region_prefixes": []},
+    {"query": "体育器材采购", "topic_keywords": ["体育器材", "体育设备", "健身器材", "运动器材", "体育设施", "训练器材", "体育用品"], "region_prefixes": []},
+    {"query": "图书采购项目", "topic_keywords": ["图书", "书籍", "教材"], "region_prefixes": []},
+    {"query": "变压器采购及安装", "topic_keywords": ["变压器", "电力", "配电"], "region_prefixes": []},
+    {"query": "保洁服务采购", "topic_keywords": ["保洁", "清洁"], "region_prefixes": []},
+    {"query": "钢结构厂房工程", "topic_keywords": ["钢结构"], "region_prefixes": []},
+    {"query": "停车场智能化改造", "topic_keywords": ["停车场", "停车"], "region_prefixes": []},
+    {"query": "空调维保服务", "topic_keywords": ["空调", "暖通", "制冷"], "region_prefixes": [], "negative_keywords": ["电梯"]}
+  ]
+}

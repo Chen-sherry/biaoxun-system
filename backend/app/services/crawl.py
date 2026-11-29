@@ -46,6 +46,8 @@ from app.services.data_clean import (
     infer_notice_type_id, infer_procure_type, infer_customer_group,
     load_industries, infer_industry_id,
     _load_notice_type_map,
+    resolve_notice_type_name, notice_type_id_by_name,
+    CCGP_CATEGORY_NOTICE_TYPE,
 )
 
 logger = logging.getLogger(__name__)
@@ -92,6 +94,18 @@ SOURCE_CCGP = {
     "detail_url_prefix": "http://www.ccgp.gov.cn",
     "field_rules": {},
     # 2026-11 降频：ccgp 封过服务器 IP，解封后维持低频（真正生效的是 bid_source.interval_minutes）
+    "interval_minutes": 180,
+}
+
+# 广东省政府采购网（2026-11-29 接入）：SPA + 网关签名，客户端见 gdgpo_client.py
+# 需配置 GDGPO_SITE_ID / GDGPO_CHANNELS 才能拉到数据；未配置时自动跳过
+SOURCE_GDGPO = {
+    "code": "gdgpo",
+    "name": "广东省政府采购网",
+    "source_type": 1,
+    "list_url": "https://gdgpo.czt.gd.gov.cn/",
+    "detail_url_prefix": "https://gdgpo.czt.gd.gov.cn",
+    "field_rules": {},
     "interval_minutes": 180,
 }
 
@@ -288,11 +302,17 @@ def _map_to_bid_info(
     winner_publish_time = clean_date(raw.get("winner_publish_time") or raw.get("win_date"))
     deadline = clean_date(raw.get("deadline"))
 
-    # 分类推断
+    # 分类推断：原站类型优先（ccgp 目录 / gdgpo 类型码），关键词细分兜底
     title = raw["title"]
     notice_type_id = raw.get("notice_type_id")
     if not notice_type_id and conn is not None:
-        notice_type_id = infer_notice_type_id(title, conn, content_text)
+        src_type_name = raw.get("notice_type_name")
+        if src_type_name:
+            resolved = resolve_notice_type_name(src_type_name, title, content_text)
+            notice_type_id = (notice_type_id_by_name(conn, resolved)
+                              or infer_notice_type_id(title, conn, content_text))
+        else:
+            notice_type_id = infer_notice_type_id(title, conn, content_text)
 
     procure_type = raw.get("procure_type") or infer_procure_type(title, content_text)
     customer_group = raw.get("customer_group") or infer_customer_group(
@@ -393,6 +413,8 @@ def crawl_ccgp(page: int = 1, category: str = "zygg_gkzb") -> List[Dict[str, Any
                 "source_url": link,
                 "publish_time": pub_time,
                 "procure_type": procure_type,
+                # 原站目录已分类 → 直接采用（"其他公告"目录不映射，留给标题推断）
+                "notice_type_name": CCGP_CATEGORY_NOTICE_TYPE.get(category),
             }
             if region:
                 code = _region_code_of(region)
@@ -672,11 +694,12 @@ def _ggzy_detail(url: str, hash_id: str) -> Optional[Dict[str, Any]]:
 # 入库 & 主入口
 # =====================================================
 
-def _get_or_create_source(db, code: str, name: str, source_type: int = 1) -> int:
+def _get_or_create_source(db, code: str, name: str, source_type: int = 1,
+                          status: int = 1) -> int:
     src = db.query(BidSource).filter(BidSource.code == code).first()
     if src:
         return src.id
-    src = BidSource(code=code, name=name, source_type=source_type, status=1)
+    src = BidSource(code=code, name=name, source_type=source_type, status=status)
     db.add(src)
     db.commit()
     db.refresh(src)
@@ -699,11 +722,15 @@ def crawl_and_save(code: str, pages: int = 1, max_detail: int = MAX_DETAIL_PER_R
             source_name = SOURCE_GGZY["name"]
         elif code == "ccgp":
             source_name = SOURCE_CCGP["name"]
+        elif code == "gdgpo":
+            source_name = SOURCE_GDGPO["name"]
         else:
             logger.error(f"[crawl] unknown source code: {code}")
             return {"source": code, "status": "error", "message": "unknown source"}
 
-        source_id = _get_or_create_source(db, code, source_name)
+        # gdgpo 首次注册为停用（需配置 GDGPO_SITE_ID/GDGPO_CHANNELS 后在后台启用）
+        source_id = _get_or_create_source(
+            db, code, source_name, status=0 if code == "gdgpo" else 1)
         # data_clean 的 load_industries / infer_notice_type_id 用的是 cursor()，要 DBAPI 连接
         conn = db.get_bind().raw_connection()
         industries = load_industries(conn)
@@ -727,11 +754,24 @@ def crawl_and_save(code: str, pages: int = 1, max_detail: int = MAX_DETAIL_PER_R
 
             if dk in existing:
                 # 已存在：正文为空的补正文（受单轮预算限制）
-                if code == "ccgp" and not existing[dk] and stats["details"] < max_detail:
+                if code in ("ccgp", "gdgpo") and not existing[dk] \
+                        and stats["details"] < max_detail:
                     row = db.query(BidInfo).filter(BidInfo.dedup_key == dk).first()
                     if row and not row.content_text:
                         stats["details"] += 1
-                        det = _fill_ccgp_detail(raw)
+                        if code == "gdgpo":
+                            from app.services.gdgpo_client import enrich_detail as _gd_enrich
+                            tmp = _gd_enrich({"external_id": ext})
+                            _html = tmp.get("content") or ""
+                            det = {
+                                "content": _html,
+                                "content_text": strip_html(_html) if _html else "",
+                                "budget": tmp.get("budget"),
+                                "winner_unit": tmp.get("winner_unit"),
+                                "win_amount": tmp.get("win_amount"),
+                            }
+                        else:
+                            det = _fill_ccgp_detail(raw)
                         if det.get("content_text"):
                             row.content = (det.get("content") or "")[:50000] or None
                             row.content_text = (det.get("content_text") or "")[:20000] or None
@@ -753,7 +793,8 @@ def crawl_and_save(code: str, pages: int = 1, max_detail: int = MAX_DETAIL_PER_R
                                                  "tenderee": row.tenderee,
                                                  "budget": row.budget,
                                                  "winner_unit": row.winner_unit,
-                                                 "win_amount": row.win_amount})
+                                                 "win_amount": row.win_amount},
+                                        html_content=row.content)
                                     for k, v in extra.items():
                                         setattr(row, k, v)
                                 except Exception:
@@ -809,7 +850,8 @@ def crawl_and_save(code: str, pages: int = 1, max_detail: int = MAX_DETAIL_PER_R
                                  "tenderee": mapped.get("tenderee"),
                                  "budget": mapped.get("budget"),
                                  "winner_unit": mapped.get("winner_unit"),
-                                 "win_amount": mapped.get("win_amount")})
+                                 "win_amount": mapped.get("win_amount")},
+                        html_content=mapped.get("content"))
                     mapped.update(extra)
                 except Exception:
                     logger.warning("入库即提取失败 title=%s", str(mapped.get("title"))[:40], exc_info=True)
@@ -909,6 +951,24 @@ def crawl_and_save(code: str, pages: int = 1, max_detail: int = MAX_DETAIL_PER_R
                     for raw in crawl_ggzy(page=1):
                         handle(raw)
                 break
+            if code == "gdgpo":
+                # 广东省政府采购网：列表 + 详情补正文（详情条数受 max_detail 限制）
+                from app.services.gdgpo_client import (
+                    fetch_list as _gd_list, enrich_detail as _gd_enrich,
+                )
+                for raw in _gd_list(page=page, page_size=20):
+                    if not raw.get("content") and stats["details"] < max_detail:
+                        stats["details"] += 1
+                        try:
+                            _gd_enrich(raw)
+                        except Exception:
+                            logger.warning("[crawl] gdgpo 详情失败 %s",
+                                           raw.get("external_id"), exc_info=True)
+                        time.sleep(0.3)
+                    handle(raw)
+                db.commit()
+                time.sleep(LIST_SLEEP)
+                continue
             # ccgp：12 个分类目录逐个抓
             for cat in CCGP_CATEGORIES:
                 for raw in crawl_ccgp(page=page, category=cat):
@@ -989,11 +1049,11 @@ def _due_to_crawl(code: str) -> bool:
 
 
 def crawl_all_registered_sources(pages_per_source: int = 1) -> List[Dict[str, Any]]:
-    """采集所有已注册的爬虫源（code in {ggzy, ccgp}）；
+    """采集所有已注册的爬虫源（code in {ggzy, ccgp, gdgpo}）；
     status=0 停用、按 bid_source.interval_minutes 降频
-    （ccgp 180 分钟、ggzy 120 分钟一次）"""
+    （ccgp 180 分钟、ggzy 120 分钟一次；gdgpo 默认停用，需后台启用）"""
     results = []
-    for code in ("ggzy", "ccgp"):
+    for code in ("ggzy", "ccgp", "gdgpo"):
         try:
             if not _due_to_crawl(code):
                 results.append({"source": code, "status": "skipped",

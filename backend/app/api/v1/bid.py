@@ -174,7 +174,7 @@ def bid_suggestions(
     from app.services.data_clean import (
         extract_tenderee, extract_budget, extract_deadline,
         extract_project_code, extract_winner, extract_candidate_table,
-        is_result_notice,
+        is_result_notice, parse_html_tables,
     )
     from app.services.source_specs import extract_via_spec
 
@@ -185,22 +185,29 @@ def bid_suggestions(
     ct = b.content_text or ""
     flat = _re.sub(r"\s+", " ", ct)
     fields: dict = {}
+    # 方向 B：HTML 表格结构化解析优先（colspan 错位/表头单位/排名列都可靠）
+    try:
+        fields.update({k: v for k, v in parse_html_tables(b.content or "").items() if v})
+    except Exception:
+        pass
     if flat:
         td = extract_tenderee(flat)
         if td:
-            fields["tenderee"] = td
+            fields.setdefault("tenderee", td)
         bg = extract_budget(flat)
         if bg:
-            fields["budget"] = bg
+            fields.setdefault("budget", bg)
         dl = extract_deadline(flat)
         if dl:
-            fields["deadline"] = dl.isoformat() if hasattr(dl, "isoformat") else str(dl)
+            fields.setdefault("deadline", dl.isoformat() if hasattr(dl, "isoformat") else str(dl))
         pc = extract_project_code((b.title or "") + " " + flat)
         if pc:
-            fields["project_code"] = pc
+            fields.setdefault("project_code", pc)
         if is_result_notice(b.title or "", ct):
             win = extract_winner(flat)
-            fields.update({k: v for k, v in win.items() if v})
+            for k, v in win.items():
+                if v:
+                    fields.setdefault(k, v)
             tab = extract_candidate_table(ct)
             for k, v in tab.items():
                 fields.setdefault(k, v)
@@ -253,7 +260,8 @@ def reextract_bid(
 
     conn = db.get_bind().raw_connection()
     try:
-        extra = extract_fields_from_text(b.title or "", ct, conn=conn.cursor(), current=merged)
+        extra = extract_fields_from_text(b.title or "", ct, conn=conn.cursor(),
+                                         current=merged, html_content=b.content)
         merged.update(extra)
     finally:
         try:
@@ -323,7 +331,8 @@ def force_ai_extract(
     # 规则 + 源站专用（和 reextract 一样）
     conn = db.get_bind().raw_connection()
     try:
-        extra = extract_fields_from_text(b.title or "", ct, conn=conn.cursor(), current=merged)
+        extra = extract_fields_from_text(b.title or "", ct, conn=conn.cursor(),
+                                         current=merged, html_content=b.content)
         merged.update(extra)
     finally:
         try:

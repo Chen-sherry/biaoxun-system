@@ -130,6 +130,30 @@ def semantic_recall(query: str, top_n: int = 60,
     return ordered, result
 
 
+def similarity_to_text(probe: str, ids: Iterable[int]) -> Dict[int, float]:
+    """计算一段文本（如否定词"培训"）与指定标讯向量的余弦相似度。
+    用于否定意图的语义过滤：字面不含该词、但语义同类的公告也能被识别。
+    矩阵未建/接口失败时返回空字典，调用方按"不过滤"降级。"""
+    _load_matrix()
+    mat = _CACHE["mat"]
+    ids_arr = _CACHE["ids"]
+    if mat is None or ids_arr is None or len(ids_arr) == 0:
+        return {}
+    try:
+        pv = encode_query(probe)
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[embedding] 否定词向量化失败: {e}")
+        return {}
+    sims = mat @ pv
+    pos = _CACHE["pos"]  # type: ignore[assignment]
+    out: Dict[int, float] = {}
+    for b in ids:
+        p = pos.get(int(b))
+        if p is not None:
+            out[int(b)] = float(sims[p])
+    return out
+
+
 def build_embeddings(rebuild: bool = False, limit: int = 0) -> int:
     """为 bid_info 生成/更新向量（供爬虫清洗提取后增量调用，也可脚本全量重建）。
     rebuild=False 只补「尚未建向量」的标讯（增量）；返回本次处理条数。"""

@@ -438,6 +438,57 @@ def _kw_match(text: str, patterns: list[str]) -> Optional[str]:
     return None
 
 
+def _extract_from_gdgpo(html: str, raw: dict) -> dict:
+    """广东省政府采购网（gpcms）详情页提取。
+
+    gpcms 详情页正文通常是「项目信息 key/value 表 + 公告正文」，
+    与 ggzy/ccgp 结构不同：优先走 HTML <table> 结构化解析，
+    再退回 data_clean 通用正则。
+    """
+    import re as _re
+    from app.services.data_clean import (
+        parse_html_tables, extract_tenderee, extract_budget,
+        extract_project_code, extract_winner, is_result_notice,
+    )
+
+    out: dict = {}
+    if not html:
+        return out
+    # 1) 表格结构化（最可靠）
+    try:
+        out.update({k: v for k, v in parse_html_tables(html).items() if v})
+    except Exception:
+        pass
+    # 2) 通用正则兜底
+    try:
+        text = BeautifulSoup(html, "html.parser").get_text(" ", strip=True)
+    except Exception:
+        text = ""
+    flat = _re.sub(r"\s+", " ", text)
+    if flat:
+        title = raw.get("title") or ""
+        if not out.get("tenderee"):
+            v = extract_tenderee(flat)
+            if v:
+                out["tenderee"] = v
+        if not out.get("budget"):
+            v = extract_budget(flat)
+            if v:
+                out["budget"] = v
+        if not out.get("project_code"):
+            v = extract_project_code(title + " " + flat)
+            if v:
+                out["project_code"] = v
+        if not (out.get("winner_unit") and out.get("win_amount")) \
+                and is_result_notice(title, text):
+            w = extract_winner(flat)
+            if w.get("winner_unit") and not out.get("winner_unit"):
+                out["winner_unit"] = w["winner_unit"]
+            if w.get("win_amount") and not out.get("win_amount"):
+                out["win_amount"] = w["win_amount"]
+    return out
+
+
 # ============================================================
 # SourceSpec 注册表
 # ============================================================
@@ -456,6 +507,14 @@ SOURCE_SPECS: Dict[str, Dict[str, Any]] = {
         "content_selectors": [
             "div#mycontent", "div.detail_content", "div.detail",
             "div.content", "div.article",
+        ],
+    },
+    "gdgpo": {
+        "name": "广东省政府采购网",
+        "extract": _extract_from_gdgpo,
+        "content_selectors": [
+            "div.main", "div.content", "div.article",
+            "div.detail", "div.gpcms-detail",
         ],
     },
 }

@@ -178,7 +178,8 @@ def batch_force_ai(db: Session = Depends(get_db), _: SysUser = AdminRole):
             conn = db.get_bind().raw_connection()
             try:
                 extra = extract_fields_from_text(b.title or "", ct,
-                                                  conn=conn.cursor(), current=merged)
+                                                  conn=conn.cursor(), current=merged,
+                                                  html_content=b.content)
                 merged.update(extra)
             finally:
                 try: conn.close()
@@ -387,9 +388,10 @@ async def prompt_try(payload: PromptTryIn, _: SysUser = AdminRole):
 
 usage_router = APIRouter(prefix="/admin/ai", tags=["后台：AI 用量"])
 
-# Qwen-turbo 计费估算（元 / 百万 token）。仅用于后台展示，不影响实际计费。
-PRICE_INPUT_PER_M = 0.3
-PRICE_OUTPUT_PER_M = 0.6
+# DeepSeek（deepseek-chat）计费估算（元 / 百万 token）。仅用于后台展示，不影响实际计费。
+# 输入按缓存未命中价；缓存命中价更低，此处不单独区分。
+PRICE_INPUT_PER_M = 2.0
+PRICE_OUTPUT_PER_M = 3.0
 
 
 def _agg(db, start, end=None):

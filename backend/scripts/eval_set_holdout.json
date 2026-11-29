@@ -1,0 +1,20 @@
+{
+  "description": "holdout 评测集：全新领域+新地区组合，不参与调参，用于检验优化是否真的泛化。ground truth 同 eval_set.json。negative_keywords：命中的结果视为不该出现（测否定意图）；date_within_days：限定距今 N 天内发布。",
+  "cases": [
+    {"query": "江苏监理服务项目", "topic_keywords": ["监理"], "region_prefixes": ["32"]},
+    {"query": "浙江绿化养护采购", "topic_keywords": ["绿化", "园林", "苗木", "种苗", "时花"], "region_prefixes": ["33"]},
+    {"query": "北京电梯维保服务", "topic_keywords": ["电梯"], "region_prefixes": ["11"]},
+    {"query": "四川垃圾分类运营服务", "topic_keywords": ["垃圾", "环卫", "清扫"], "region_prefixes": ["51"]},
+    {"query": "山东暖通空调设备采购", "topic_keywords": ["空调", "暖通", "通风"], "region_prefixes": ["37"]},
+    {"query": "湖北印刷服务采购", "topic_keywords": ["印刷", "印务", "印制"], "region_prefixes": ["42"]},
+    {"query": "供水管网改造工程", "topic_keywords": ["供水", "管网", "给水"], "region_prefixes": []},
+    {"query": "档案馆数字化加工服务", "topic_keywords": ["档案", "数字化"], "region_prefixes": []},
+    {"query": "教学设备采购项目", "topic_keywords": ["教学设备", "实验室", "实训"], "region_prefixes": []},
+    {"query": "医疗设备采购项目", "topic_keywords": ["医疗设备", "医疗器械", "超声", "CT"], "region_prefixes": []},
+    {"query": "桥梁检测与养护工程", "topic_keywords": ["桥梁", "危桥", "桥隧"], "region_prefixes": []},
+    {"query": "软件开发服务采购", "topic_keywords": ["软件开发", "系统开发", "开发服务"], "region_prefixes": []},
+    {"query": "安保服务采购项目", "topic_keywords": ["安保", "保安", "秩序维护"], "region_prefixes": []},
+    {"query": "近一个月内的信息化运维服务", "topic_keywords": ["信息化", "运维", "系统维护"], "region_prefixes": [], "date_within_days": 31},
+    {"query": "华南地区运营商项目 不要培训类", "topic_keywords": ["运营商", "通信", "电信", "移动", "联通", "铁塔"], "region_prefixes": ["44", "45", "46", "81", "82"], "negative_keywords": ["培训", "学院", "教育", "实训"]}
+  ]
+}

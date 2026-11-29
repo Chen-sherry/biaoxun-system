@@ -111,12 +111,12 @@ def hot_bids(
     limit: int = Query(20, ge=1, le=50),
     db: Session = Depends(get_db),
 ):
-    """按发布时间倒序 + 置顶优先，返回首页的热门标讯列表。"""
+    """按入库时间倒序，返回首页最新标讯列表。"""
     items = (
         db.query(BidInfo)
         .filter(BidInfo.status == 1)
         .options(defer(BidInfo.content), defer(BidInfo.content_text))
-        .order_by(BidInfo.is_top.desc(), BidInfo.publish_time.desc())
+        .order_by(BidInfo.created_at.desc())
         .limit(limit)
         .all()
     )
