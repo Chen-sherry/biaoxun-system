@@ -158,6 +158,47 @@ def _strip_surround_words(cond: Dict[str, Any], core_city: str) -> Dict[str, Any
 
 
 # ---------------------------------------------------------------- #
+#  0.5 DB Prompt 同步：启动时强制把源码默认 Prompt 刷进 DB
+#     坑：ai_setting 表有 DB 缓存，`svc.get_prompt()` 永远返回 DB 里的值
+#     即使你改了源码 `TRANSLATE_PROMPT`，DB 不更就不生效！
+#     这个函数在模块 import 时跑一次，确保 DB 和源码对齐
+#     注意：必须在 TRANSLATE_PROMPT / SCORE_PROMPT 定义之后调用
+# ---------------------------------------------------------------- #
+
+def _force_sync_code_prompts_to_db() -> None:
+    """启动时把源码里的 TRANSLATE_PROMPT/SCORE_PROMPT 灌进 DB（若 DB 值偏离源码）。"""
+    import threading
+    def _work():
+        try:
+            from app.database import SessionLocal
+            db = SessionLocal()
+            try:
+                # prompt.search_translate
+                db_cur = svc.get_prompt("prompt.search_translate", TRANSLATE_PROMPT)
+                if db_cur != TRANSLATE_PROMPT:
+                    db.execute(text(
+                        "UPDATE ai_setting SET value = :v, updated_at = NOW() "
+                        "WHERE setting_key = 'prompt.search_translate'"
+                    ), {"v": TRANSLATE_PROMPT})
+                    logger.warning("[ai_search] DB prompt.search_translate 与源码不一致，已强制同步")
+                # prompt.search_score
+                db_cur2 = svc.get_prompt("prompt.search_score", SCORE_PROMPT)
+                if db_cur2 != SCORE_PROMPT:
+                    db.execute(text(
+                        "UPDATE ai_setting SET value = :v, updated_at = NOW() "
+                        "WHERE setting_key = 'prompt.search_score'"
+                    ), {"v": SCORE_PROMPT})
+                    logger.warning("[ai_search] DB prompt.search_score 与源码不一致，已强制同步")
+                db.commit()
+            finally:
+                db.close()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[ai_search] 启动 DB Prompt 同步跳过（DB 未就绪？）: {e}")
+    # 后台线程跑，不阻塞 import
+    threading.Thread(target=_work, daemon=True).start()
+
+
+# ---------------------------------------------------------------- #
 #  1. 大白话 → 结构化检索条件
 # ---------------------------------------------------------------- #
 
@@ -1111,6 +1152,10 @@ SCORE_PROMPT = """你是标讯相关性评分员。对每条候选公告，分�
 一致性要求（重要）：同一批里主题相近的公告，topic 分必须接近（例如两条"运营商拓展业务"不能一个 60 一个 10）；请按吻合程度给出有区分度的连续分数。
 
 只输出 JSON：{"results":[{"id":1,"topic":82,"region":100,"type":90,"time":100}]}"""
+
+
+# 启动时后台线程把源码 Prompt 强制刷进 DB（防 DB 覆盖源码的坑）
+_force_sync_code_prompts_to_db()
 
 
 def _lib_date_note() -> Tuple[str, str]:
