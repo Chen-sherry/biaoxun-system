@@ -336,6 +336,7 @@ def _map_to_bid_info(
         "tenderee": raw.get("tenderee") or raw.get("buyer_name"),
         "agency": raw.get("agency"),
         "region_code": raw.get("region_code"),
+        "region_name": raw.get("region_name"),
         "publish_time": publish_time,
         "winner_publish_time": winner_publish_time,
         "deadline": deadline,

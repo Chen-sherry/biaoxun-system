@@ -636,6 +636,10 @@ _WINNER_UNIT_RES = [
     # 保险起见，加前缀约束
     re.compile(r"(?:成交|中标|结果)信息[：:]?\s*供应商名称[：:]\s*([^\s，,；;。]{2,60})"),
 
+    # === v4（2026-12-02）：兵团式候选人表 ===
+    # "第一名 单位名称 武汉烽火信息集成技术有限公司 投标报价 大写 ... 小写 2707777.0200（元)"
+    re.compile(r"第一名\s*单位名称\s+([^\s，,；;。]{4,60})"),
+
     # === 8531 格式：排序第一名为值 ===
     re.compile(r"排序第一名为[：:]?\s*([^\s，,；;。]{2,60})"),
 
@@ -659,9 +663,16 @@ _WINNER_AMOUNT_RES = [
     re.compile(r"(?:成交|出让|竞得)(?:价|金额)\s*[（(][^）)]*[）)]?"
                r"\s*[：:为约]?\s*([\d,]+(?:\.\d+)?)\s*(亿元|万元|元)"),
 
+    # === v4（2026-12-02）：候选人表 "小写 2707777.0200（元)" ===
+    re.compile(r"小写\s*([\d,]+(?:\.\d+)?)\s*[（(]?\s*(亿元|万元|元)?"),
+
     # === v3（2026-12-01）：最终报价/评审报价（候选人排名表里的格式） ===
     re.compile(r"(?:最终报价|中标报价|成交报价)[：:]\s*([\d,]+(?:\.\d+)?)\s*(亿元|万元|元)?"),
 ]
+# v4（2026-12-02）云南式候选人表：单位在前，「价格类型：(万元) 报价：477.156543」
+_WINNER_PRICE_TYPE_RE = re.compile(
+    r"价格类型\s*[：:]\s*[（(]\s*(亿元|万元|元)\s*[）)]\s*报价\s*[：:]\s*([\d,]+(?:\.\d+)?)")
+
 # 单位写在表头的表格：「成交价（万元）482.1375」——数值不带单位，单独解析
 _WINNER_AMOUNT_HEADER_UNIT_RE = re.compile(
     r"(?:成交|中标|出让|竞得|挂牌)(?:价|金额|总价)\s*"
@@ -1346,6 +1357,18 @@ def extract_winner(text: str) -> dict:
                 continue
             out["win_amount"] = val
             break
+    if not out.get("win_amount"):
+        # v4：价格类型在前 + 报价在后（云南候选人表）
+        m = _WINNER_PRICE_TYPE_RE.search(flat)
+        if m:
+            try:
+                val = float(m.group(2).replace(",", ""))
+            except ValueError:
+                val = 0
+            if val > 0:
+                val = val * {"亿元": 100000000, "万元": 10000, "元": 1}[m.group(1)]
+                if val >= _MIN_WIN_AMOUNT:
+                    out["win_amount"] = val
     if not out.get("win_amount"):
         # 单位在表头：「成交价（万元）482.1375」
         m = _WINNER_AMOUNT_HEADER_UNIT_RE.search(flat)

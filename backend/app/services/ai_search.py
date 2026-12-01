@@ -208,8 +208,8 @@ TRANSLATE_PROMPT = """你是标讯（招投标公告）检索系统的查询转�
 
 可用字段与取值规则：
 - keywords: string[]，3~6 个核心检索词（保留原意，名词短语，不要含"找/帮我/最近"等虚词）
-- synonyms: string[]，2~10 个同义词、上位词或地区展开词（如 学校→中小学、幼儿园、教育局；医院→卫生院、人民医院），用于扩大召回；没有合适的给 []
-- 地区概念必须展开：用户提到口语化区域时，keywords 保留概念词本身，synonyms 必须列出该区域覆盖的省市名，让省市名参与召回。常见展开：华南→广东、广西、海南、香港、澳门；华东→上海、江苏、浙江、安徽、福建、江西、山东；华北→北京、天津、河北、山西、内蒙古；华中→河南、湖北、湖南；西北→陕西、甘肃、青海、宁夏、新疆；西南→重庆、四川、贵州、云南、西藏；粤北→韶关、清远、云浮；珠三角→广州、深圳、佛山、东莞、中山、珠海、惠州、江门、肇庆；粤东→汕头、潮州、揭阳、汕尾；粤西→湛江、茂名、阳江；长三角→上海、南京、杭州、苏州、无锡、宁波；京津冀→北京、天津、石家庄；东北→辽宁、吉林、黑龙江
+- synonyms: string[]，2~10 个业务同义词、上位词或同类机构名（如 学校→中小学、幼儿园、教育局；医院→卫生院、人民医院；运营商→通信、基站），用于扩大召回；**只放业务词，绝对不要放地区名/省市名**；没有合适的给 []
+- 地区处理规则：region_code 字段独立承接地区过滤（如用户说"华南"，region_code=null，但 region_name="华南"，代码层会自动展开成 44/45/46/81/82 前缀匹配）。**synonyms 里绝对不要放地区名、省市名、区县名**，这些会污染业务同义词、稀释真正的业务关键词排名
 - region_code: 6 位国标行政区划代码（如 合肥=340100、安徽=340000、北京=110000、朝阳区=110105）。用户提到市/区县用对应完整代码，提到省用省代码，没提则 null
 - region_name: 与 region_code 对应的中文名（如 合肥、安徽），用于显示，没提则 null
 - date_from / date_to: YYYY-MM-DD，按用户话里的相对时间换算成具体日期（如"最近一个月"→ date_from=一个月前），没提则 null
@@ -230,7 +230,9 @@ TRANSLATE_PROMPT = """你是标讯（招投标公告）检索系统的查询转�
 2. 提到"最近/近 N 天/本月"等相对时间必须换算成具体日期
 3. keywords 必须覆盖检索主题核心名词（如"学校""医院"），不得用"项目""招标"这类泛词顶替
 4. weights 四维之和必须等于 100
-5. keywords 必须包含具体品牌/实体词（如"运营商"查询必须把"移动/电信/联通/铁塔/广电"放入 keywords 而非 synonyms；"三大运营商"同上；"银行"查询必须把"工商银行/建设银行/农业银行"等放入 keywords）。synonyms 只放主体的上下游、项目类型、领域扩展词（如"通信工程""网络建设"），绝不能挤占具体品牌词位。**注意**：只有当查询主体明确是"学校"类时才列"中小学/幼儿园"，主体是"教学设备""教育装备"时不要列学校名；只有主体是"医院"类时才列"卫生院/人民医院"，主体是"医疗设备"时不要列医院名
+
+注：具体品牌词的强制注入已由代码层 `_inject_brand_keywords` 兜底（零 token 成本），
+本 Prompt 不做重复约束，以免干扰你对普通 query 的正常关键词组织。
 
 只输出 JSON，不要任何其他文字。示例输出：
 {"keywords":["学校","消防设施改造"],"synonyms":["中小学","幼儿园"],"region_code":"340100","region_name":"合肥","date_from":"2026-10-24","date_to":null,"notice_type":"中标公告","procure_type":null,"customer_group":null,"budget_min":null,"budget_max":null,"exclude_keywords":[],"weights":{"topic":45,"region":25,"type":15,"time":15}}
@@ -488,15 +490,24 @@ def _inject_brand_keywords(cond: Dict[str, Any], query: str = "") -> Dict[str, A
 
 
 def _expand_region_aliases(query: str, cond: Dict[str, Any]) -> Dict[str, Any]:
-    """用户话里出现口语区域词时，把覆盖城市并入 synonyms 参与召回。"""
-    blob = (query or "") + " " + " ".join(cond.get("keywords") or [])
-    syn = list(cond.get("synonyms") or [])
-    for alias, cities in REGION_ALIAS.items():
-        if alias in blob:
-            for c in cities:
-                if c not in syn:
-                    syn.append(c)
-    cond["synonyms"] = syn[:12]
+    """已废弃：地区过滤由 region_code 字段 + LIKE 前缀独立处理，synonyms 塞地区城市反而稀释业务关键词排名。
+    保留函数签名兼容旧调用点，但不再往 synonyms 里加东西。"""
+    return cond
+
+
+def _filter_region_words_from_cond(cond: Dict[str, Any]) -> Dict[str, Any]:
+    """兜底：从 synonyms 和 keywords 里摘掉 REGION_WORD_SET 命中的地区词。
+    即使 prompt 改了 / _expand_region_aliases 空了，LLM 仍可能把地区词偷偷塞进 syn/kw。"""
+    if not REGION_WORD_SET:
+        return cond
+    before_syn = len(cond.get("synonyms") or [])
+    before_kw = len(cond.get("keywords") or [])
+    for key in ("keywords", "synonyms"):
+        words = cond.get(key) or []
+        cond[key] = [w for w in words if w not in REGION_WORD_SET]
+    removed = (before_syn - len(cond.get("synonyms") or [])) + (before_kw - len(cond.get("keywords") or []))
+    if removed:
+        logger.info(f"[ai_search] 过滤地区词 -{removed} → syn剩{len(cond.get('synonyms') or [])} kw剩{len(cond.get('keywords') or [])}")
     return cond
 
 
@@ -607,6 +618,8 @@ def translate_query(query: str) -> Tuple[Dict[str, Any], bool]:
         result = _expand_region_aliases(query, data)
         # 品牌词硬注入：兜底 pro 模型把具体品牌踢去 synonyms 的退化
         result = _inject_brand_keywords(result, query)
+        # 兜底：从 syn/kw 里摘掉 REGION_WORD_SET 命中的地区词（prompt 可能不听话）
+        result = _filter_region_words_from_cond(result)
         # 写入缓存（转译结果对同一 query 高度稳定，缓存 1 小时，减少重复 LLM 与结果抖动）
         cache_set(ck, result, ttl=3600)
         return result, True
@@ -1938,8 +1951,8 @@ def ai_search(query: str, limit: int = 120,
     if is_fallback_mode:
         display_min = 53
 
-    if scored and scored[0]["score"] < display_min:
-        # 全量候选最高分都不到门槛 → 没有一条像样的，直接空态，不推垃圾充数
+    if not scored or scored[0]["score"] < display_min:
+        # 全空 或 全量候选最高分都不到门槛 → 没有一条像样的，直接空态，不推垃圾充数
         items_out: List[Dict[str, Any]] = []
         fallback_used = True     # 语义：兜底已启用且没有好结果
     else:

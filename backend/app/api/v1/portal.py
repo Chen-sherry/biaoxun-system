@@ -29,8 +29,17 @@ def _bid_to_public_dict(b: BidInfo, db: Session) -> dict:
         "notice_type": db.query(DictNoticeType.name)
             .filter(DictNoticeType.id == b.notice_type_id).scalar() if b.notice_type_id else None,
         "region_code": b.region_code,
-        "region_name": db.query(DictRegion.name)
-            .filter(DictRegion.code == b.region_code).scalar() if b.region_code else None,
+        "region_name": (
+            b.region_name
+            or (db.query(DictRegion.name)
+                .filter(DictRegion.code == b.region_code).scalar())
+            or (db.query(DictRegion.name)
+                .filter(DictRegion.code == (b.region_code[:4] + "00")).scalar()
+                if b.region_code and len(b.region_code) >= 4 else None)
+            or (db.query(DictRegion.name)
+                .filter(DictRegion.code == (b.region_code[:2] + "0000")).scalar()
+                if b.region_code and len(b.region_code) >= 2 else None)
+        ),
         "publish_time": b.publish_time,
         "winner_publish_time": b.winner_publish_time,
         "deadline": b.deadline,

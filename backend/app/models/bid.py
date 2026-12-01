@@ -30,6 +30,7 @@ class BidInfo(TimestampMixin, Base):
     notice_type_id = Column(Integer, ForeignKey("dict_notice_type.id"), nullable=True, comment="公告类型")
     industry_id = Column(Integer, ForeignKey("dict_industry.id"), nullable=True, comment="行业分类")
     region_code = Column(String(16), nullable=True, index=True, comment="地区代码")
+    region_name = Column(String(64), nullable=True, comment="地区名称")
     publish_time = Column(DateTime, nullable=True, comment="公告发布时间（原文）")
     deadline = Column(DateTime, nullable=True, comment="报名/投标截止时间")
     budget = Column(String(64), nullable=True, comment="预算金额（原字符串，保留币种）")

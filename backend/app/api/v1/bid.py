@@ -30,8 +30,21 @@ def _bid_to_dict(b: BidInfo, db: Session) -> dict:
             .filter(DictNoticeType.id == b.notice_type_id).scalar() if b.notice_type_id else None,
         "notice_type_id": b.notice_type_id,
         "region_code": b.region_code,
-        "region_name": db.query(DictRegion.name)
-            .filter(DictRegion.code == b.region_code).scalar() if b.region_code else None,
+        "region_name": (
+            b.region_name  # 优先用爬虫从源站拿到的 region_name
+            or (db.query(DictRegion.name)
+                .filter(DictRegion.code == b.region_code).scalar())  # 精确匹配国标码
+            or (  # 前缀 fallback: 440112 → 440100 → 广州市
+                db.query(DictRegion.name)
+                .filter(DictRegion.code == (b.region_code[:4] + "00")).scalar()
+                if b.region_code and len(b.region_code) >= 4 else None
+            )
+            or (  # 再 fallback 到省: 440112 → 440000 → 广东省
+                db.query(DictRegion.name)
+                .filter(DictRegion.code == (b.region_code[:2] + "0000")).scalar()
+                if b.region_code and len(b.region_code) >= 2 else None
+            )
+        ),
         "publish_time": b.publish_time,
         "winner_publish_time": b.winner_publish_time,
         "deadline": b.deadline,

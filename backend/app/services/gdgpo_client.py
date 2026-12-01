@@ -187,6 +187,7 @@ def _row_to_raw(row: Dict[str, Any], notice_type_code: str = "") -> Optional[Dic
         "tenderee": row.get("purchaser") or row.get("author"),
         "agency": row.get("agency"),
         "region_code": row.get("regionCode"),
+        "region_name": row.get("regionName"),
         "budget": row.get("budget"),
         "winner_unit": row.get("bidCompany") or row.get("supplierName"),
         "win_amount": row.get("successfulMoney"),
@@ -206,7 +207,7 @@ def enrich_detail(raw: Dict[str, Any]) -> Dict[str, Any]:
         raw["content"] = content
     for src_key, dst_key in (
         ("purchaser", "tenderee"), ("agency", "agency"),
-        ("regionCode", "region_code"), ("budget", "budget"),
+        ("regionCode", "region_code"), ("regionName", "region_name"), ("budget", "budget"),
         ("bidCompany", "winner_unit"), ("supplierName", "winner_unit"),
         ("successfulMoney", "win_amount"), ("openTenderTime", "deadline"),
         ("noticeTime", "publish_time"),
