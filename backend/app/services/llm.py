@@ -149,6 +149,7 @@ async def achat(
     )
 
     last_err: Optional[LLMError] = None
+    using_backup = False
     for attempt in range(retries + 1):
         t0 = time.monotonic()
         try:
@@ -156,15 +157,29 @@ async def achat(
                 r = await client.post(url, headers=headers, json=payload)
             latency_ms = int((time.monotonic() - t0) * 1000)
 
-            if r.status_code in (401, 403):
+            if r.status_code in (401, 402, 403):
+                # 主线路鉴权失败/余额耗尽 → 自动切备用线路重试
+                if (not using_backup and settings.deepseek_api_key_backup
+                        and settings.deepseek_base_url_backup):
+                    logger.warning("[llm] tag=%s 主线路 HTTP %s，切换备用线路 %s",
+                                   tag, r.status_code, settings.deepseek_base_url_backup)
+                    using_backup = True
+                    url, headers = _make_endpoint(
+                        settings.deepseek_base_url_backup,
+                        settings.deepseek_api_key_backup)
+                    # 备用线路（DeepSeek 官方）可能没有主线路的模型 ID，统一换备用模型
+                    payload["model"] = settings.deepseek_model_backup
+                    continue
                 raise LLMError(f"DeepSeek 鉴权失败 HTTP {r.status_code}", kind="auth",
                                status=r.status_code)
             if r.status_code in _RETRYABLE_STATUS:
                 last_err = LLMError(f"DeepSeek HTTP {r.status_code}: {r.text[:200]}",
                                     kind="http", status=r.status_code)
                 if attempt < retries:
-                    logger.warning("[llm] tag=%s 可重试状态 %s，第 %d 次重试",
-                                   tag, r.status_code, attempt + 1)
+                    backoff = settings.llm_backoff_ms * (attempt + 1) / 1000.0
+                    logger.warning("[llm] tag=%s HTTP %s 可重试，第 %d 次重试，等待 %.1fs",
+                                   tag, r.status_code, attempt + 1, backoff)
+                    await asyncio.sleep(backoff)
                     continue
                 raise last_err
             if r.status_code >= 400:
@@ -192,7 +207,10 @@ async def achat(
         except (httpx.TimeoutException, httpx.TransportError) as e:
             last_err = LLMError(f"DeepSeek 超时/网络错误: {e}", kind="timeout")
             if attempt < retries:
-                logger.warning("[llm] tag=%s %s，第 %d 次重试", tag, e, attempt + 1)
+                backoff = settings.llm_backoff_ms * (attempt + 1) / 1000.0
+                logger.warning("[llm] tag=%s %s，第 %d 次重试，等待 %.1fs",
+                               tag, type(e).__name__, attempt + 1, backoff)
+                await asyncio.sleep(backoff)
                 continue
             raise last_err from e
 
@@ -335,6 +353,7 @@ async def achat_stream(
 
     first_token = True
     last_err: Optional[Exception] = None
+    using_backup = False
 
     for attempt in range(retries + 1):
         first_token = True
@@ -342,7 +361,23 @@ async def achat_stream(
         try:
             async with httpx.AsyncClient(timeout=timeout) as client:
                 async with client.stream("POST", url, headers=headers, json=payload) as r:
-                    if r.status_code in (401, 403):
+                    if r.status_code in (401, 402, 403):
+                        # 主线路鉴权失败/余额耗尽 → 首 token 前可安全切备用线路
+                        if (not using_backup and settings.deepseek_api_key_backup
+                                and settings.deepseek_base_url_backup):
+                            logger.warning("[llm] tag=%s 主线路 HTTP %s，切换备用线路 %s",
+                                           tag, r.status_code, settings.deepseek_base_url_backup)
+                            using_backup = True
+                            url, _ = _make_endpoint(
+                                settings.deepseek_base_url_backup,
+                                settings.deepseek_api_key_backup)
+                            headers = {
+                                "Authorization": f"Bearer {settings.deepseek_api_key_backup}",
+                                "Content-Type": "application/json",
+                                "Accept": "text/event-stream",
+                            }
+                            payload["model"] = settings.deepseek_model_backup
+                            continue   # 下一轮 attempt 即用备用线路发请求
                         raise LLMError(
                             f"DeepSeek 鉴权失败 HTTP {r.status_code}",
                             kind="auth", status=r.status_code,
@@ -436,7 +471,10 @@ async def achat_stream(
             # 已经流出过 token，不再重试
             break
         if attempt < retries:
-            logger.warning("[llm.stream] tag=%s 第 %d 次重试: %s", tag, attempt + 1, last_err)
+            backoff = settings.llm_backoff_ms * (attempt + 1) / 1000.0
+            logger.warning("[llm.stream] tag=%s 第 %d 次重试: %s，等待 %.1fs",
+                           tag, attempt + 1, last_err, backoff)
+            await asyncio.sleep(backoff)
             continue
         break
 

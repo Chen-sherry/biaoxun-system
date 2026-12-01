@@ -67,6 +67,28 @@
               <div class="usage-sub">{{ p.calls }} 次调用 · 约 ¥{{ p.cost.toFixed(2) }}</div>
               <div class="usage-line"></div>
             </div>
+            <!-- 线路余额/已用 -->
+            <div class="usage-item balance-item" v-if="balance" :style="{ '--c': '#f59e0b' }">
+              <div class="usage-label">主线路额度</div>
+              <div class="usage-value" v-if="balance.primary?.remaining != null">
+                ${{ Number(balance.primary.remaining).toFixed(2) }}<small> 剩余</small>
+              </div>
+              <div class="usage-value" v-else-if="balance.primary?.used != null">
+                ${{ Number(balance.primary.used).toFixed(2) }}<small> 已用</small>
+              </div>
+              <div class="usage-value" v-else-if="balance.backup?.balance != null">
+                ¥{{ Number(balance.backup.balance).toFixed(2) }}<small> 备用余额</small>
+              </div>
+              <div class="usage-sub">
+                <template v-if="balance.primary?.used != null">
+                  总额 ${{ Number(balance.primary.quota_total ?? 100).toFixed(0) }} · 已用 ${{ Number(balance.primary.used).toFixed(3) }}
+                </template>
+                <template v-else-if="balance.primary">主线路查询异常</template>
+                <template v-if="balance.backup?.balance != null"> · 备用 ¥{{ Number(balance.backup.balance).toFixed(2) }}</template>
+                <template v-else-if="balance.backup"> · 备用线路异常</template>
+              </div>
+              <div class="usage-line"></div>
+            </div>
           </div>
 
           <div class="usage-body">
@@ -96,13 +118,14 @@
 import { computed, onMounted, ref } from 'vue'
 import * as echarts from 'echarts'
 import { Tickets, TrendCharts, Warning, Connection, Top, Clock, Coin } from '@element-plus/icons-vue'
-import { fetchStatsOverview, fetchAIUsage } from '@/api'
+import { fetchStatsOverview, fetchAIUsage, fetchAIBalance } from '@/api'
 
 const chartRef = ref<HTMLElement | null>(null)
 const usageChartRef = ref<HTMLElement | null>(null)
 const loading = ref(false)
 const overview = ref<any>(null)
 const usage = ref<any>(null)
+const balance = ref<any>(null)
 const today = new Date().toLocaleDateString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' })
 
 const cards = computed(() => {
@@ -210,6 +233,12 @@ async function loadUsage() {
   } catch { /* 统计失败不影响总览 */ }
 }
 
+async function loadBalance() {
+  try {
+    balance.value = await fetchAIBalance()
+  } catch { /* 余额查询失败不影响总览 */ }
+}
+
 function renderChart(trend: any[]) {
   if (!chartRef.value || !trend?.length) return
   const chart = echarts.init(chartRef.value)
@@ -261,6 +290,7 @@ async function loadStats() {
 onMounted(() => {
   loadStats()
   loadUsage()
+  loadBalance()
 })
 </script>
 

@@ -238,3 +238,7 @@ export function tryAIPrompt(payload: { setting_key: string; input_text: string }
 export function fetchAIUsage() {
   return request.get('/api/v1/admin/ai/usage')
 }
+// AI 线路用量（主线路已用 + 备用线路余额）
+export function fetchAIBalance() {
+  return request.get('/api/v1/admin/ai/balance', { timeout: 15000 })
+}

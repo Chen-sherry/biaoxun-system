@@ -42,8 +42,8 @@ CANDIDATE_LIMIT = 200  # 召回池上限（DB 粗筛）—— 扩大召回范围
 SCORE_CAP = 100        # 默认送 LLM 打分的候选上限 —— 扩大 LLM 打分范围
 MIN_CANDIDATES = 40    # 单层召回不足此数则继续放宽并累积合并（避免首层非空即停导致召回过少）
 FALLBACK_MIN_SCORE = 40  # 兜底展示的分数线：最高分低于此值视为真无关，返回空态而非垃圾
-SCORING_CHUNK = 50     # 每次打分调用的候选批量 —— 批大→调用次数减半，省 token
-SCORE_WORKERS = 2      # 打分批次并行度 —— 降并发，减少 API 瞬时爆击
+SCORING_CHUNK = 25     # 每次打分调用的候选批量 —— 25 是经实验最优的批大小（50 会掉精度）
+SCORE_WORKERS = 2      # 打分批次并行度 —— 从 4 降到 2，减少 API 瞬时爆击省 token
 
 FT_INDEX_CACHE_S = 300   # FULLTEXT 索引存在性探测缓存
 LIB_DATE_CACHE_S = 600   # 库内日期范围缓存
@@ -469,8 +469,9 @@ def build_ft_query(keywords: List[str], mode: str = "or",
             seen.add(w)
             cleaned.append(w)
 
-    # keywords 先入池（上限 8，保证核心词优先）
-    _push(list(keywords or []), 8)
+    # keywords 先入池（上限 8，保证核心词优先）——也要剔除纯地区词，
+    # 否则 translate 把"广东/广西"塞进 keywords 会直接把召回池放大 3x
+    _push([w for w in (keywords or []) if str(w).strip() not in REGION_WORD_SET], 8)
     # extra/synonyms 补位：剔除纯地区词，只填剩余到 12
     if extra:
         _push([w for w in extra if str(w).strip() not in REGION_WORD_SET], 12)
@@ -1707,9 +1708,10 @@ def ai_search(query: str, limit: int = 120,
     # 否定意图的语义过滤（字面已由 SQL 拦掉，这里捞语义同类的"培训/实训"等）
     scored, neg_dropped = _negative_semantic_filter(scored, cond)
 
-    # 兜底模式（LLM 全挂）时门槛降两档：规则兜底全压 topic，分数段通常 50~55
+    # 兜底模式门槛降两档：全规则兜底 或 LLM 全挂（所有 batch 都降级），分数段通常 50~55
     display_min = MID_SCORE
-    if score_diag.get("mode") == "rule":
+    is_fallback_mode = score_diag.get("mode") == "rule" or score_diag.get("llm_score_ok") is False
+    if is_fallback_mode:
         display_min = 53
 
     if scored and scored[0]["score"] < display_min:

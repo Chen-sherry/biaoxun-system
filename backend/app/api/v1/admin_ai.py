@@ -496,3 +496,88 @@ def ai_usage_stats(db: Session = Depends(get_db), _: SysUser = AdminRole):
         },
         "server_time": now.strftime("%Y-%m-%d %H:%M:%S"),
     })
+
+
+# ============= 线路用量/余额 =============
+
+_BALANCE_CACHE: dict = {"ts": 0.0, "data": None}
+_BALANCE_TTL = 300  # 秒：5 分钟缓存，避免每次刷首页都打上游
+
+
+@usage_router.get("/balance", summary="AI 线路用量（主线路已用 + 备用线路余额）")
+async def ai_balance(_: SysUser = AdminRole):
+    """主线路（eazydata）只开放已用量查询；备用线路（DeepSeek 官方）开放余额查询。
+    任一失败不阻塞另一个，字段为 null 表示查不到。"""
+    import time as _time
+    if _BALANCE_CACHE["data"] and _time.time() - _BALANCE_CACHE["ts"] < _BALANCE_TTL:
+        return ApiResponse.ok(_BALANCE_CACHE["data"])
+
+    import httpx
+    from app.config import settings
+
+    primary = None
+    backup = None
+
+    # 主线路：eazydata 已用额度（/v1/dashboard/billing/usage）
+    if settings.deepseek_api_key and settings.deepseek_base_url:
+        try:
+            url = settings.deepseek_base_url.rstrip("/") + "/dashboard/billing/usage"
+            async with httpx.AsyncClient(timeout=8) as client:
+                r = await client.get(
+                    url,
+                    headers={"Authorization": f"Bearer {settings.deepseek_api_key}"})
+            if r.status_code == 200:
+                used = r.json().get("total_usage")
+                # 单位是「美分」不是美元（one-api/new-api 兼容接口惯例）：
+                # 实测接口返回 33.359，平台后台「统计配额」显示 $0.335（33.359/100）
+                used_f = round(float(used) / 100.0, 6) if used is not None else None
+                # eazydata 只开放已用量；总额度在 admin 设置 param.ai_quota_total 配置
+                # 剩余 = 总额 - 已用
+                try:
+                    quota_total = float(svc.get("param.ai_quota_total", 100.0) or 100.0)
+                except (TypeError, ValueError):
+                    quota_total = 100.0
+                primary = {
+                    "line": "主线路",
+                    "provider": settings.deepseek_base_url.split("//")[-1].split("/")[0],
+                    "used": used_f,
+                    "quota_total": quota_total,
+                    "remaining": (round(quota_total - used_f, 4)
+                                  if used_f is not None else None),
+                    "ok": True,
+                }
+            else:
+                primary = {"line": "主线路", "ok": False,
+                           "error": f"HTTP {r.status_code}"}
+        except Exception as e:  # noqa: BLE001
+            primary = {"line": "主线路", "ok": False, "error": str(e)[:120]}
+
+    # 备用线路：DeepSeek 官方余额（/user/balance）
+    if settings.deepseek_api_key_backup:
+        try:
+            async with httpx.AsyncClient(timeout=8) as client:
+                r = await client.get(
+                    "https://api.deepseek.com/user/balance",
+                    headers={"Authorization": f"Bearer {settings.deepseek_api_key_backup}"})
+            if r.status_code == 200:
+                infos = (r.json() or {}).get("balance_infos") or []
+                b = infos[0] if infos else {}
+                backup = {
+                    "line": "备用线路",
+                    "provider": "api.deepseek.com",
+                    "balance": float(b.get("balance") or b.get("total_balance") or 0),
+                    "currency": b.get("currency") or "CNY",
+                    "available": (r.json() or {}).get("is_available"),
+                    "ok": True,
+                }
+            else:
+                backup = {"line": "备用线路", "ok": False,
+                          "error": f"HTTP {r.status_code}"}
+        except Exception as e:  # noqa: BLE001
+            backup = {"line": "备用线路", "ok": False, "error": str(e)[:120]}
+
+    data = {"primary": primary, "backup": backup,
+            "server_time": _time.strftime("%Y-%m-%d %H:%M:%S")}
+    _BALANCE_CACHE["ts"] = _time.time()
+    _BALANCE_CACHE["data"] = data
+    return ApiResponse.ok(data)

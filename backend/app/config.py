@@ -62,7 +62,14 @@ class Settings(BaseSettings):
     deepseek_api_key: str = ""
     deepseek_base_url: str = "https://api.deepseek.com/v1"
     deepseek_model: str = "deepseek-chat"
-    llm_max_retries: int = 1   # LLM 可重试错误（timeout/429/5xx）的重试次数
+    # 备用线路：主线路 401/402/403（鉴权失败/余额耗尽）时自动切换
+    deepseek_api_key_backup: str = ""
+    deepseek_base_url_backup: str = ""
+    deepseek_model_backup: str = "deepseek-chat"
+    llm_max_retries: int = 3   # LLM 可重试错误（timeout/429/5xx）的重试次数
+    # 对 503（CPU 过载）/ 429（限流）的专门退避：
+    # 503 通常是瞬时过载，2~8 秒内恢复；每次重试前 sleep backoff_ms * attempt
+    llm_backoff_ms: int = 2000  # 首退避 2s，指数加 4s、8s
     chat_daily_limit: int = 30  # AI 悬浮球：每会员每日对话条数频控（0=不限）
 
     # ===== 阿里云 DashScope（DeepSeek 兜底 · qwen-plus）=====
