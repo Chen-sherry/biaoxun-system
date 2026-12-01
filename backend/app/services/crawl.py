@@ -887,18 +887,27 @@ def crawl_and_save(code: str, pages: int = 1, max_detail: int = MAX_DETAIL_PER_R
 
             # 双线第二道（2026-11-26）：规则提取后关键字段仍不满 → AI 兜底提取，
             # 同一次调用顺带让 AI 分类（行业/客群/公告类型，方案 A 不新增触发）。
-            #   - 总开关关闭（后台待审核页）→ 不调 AI，统一转人工审核
-            #   - 调用失败（超时/HTTP 错误/解析失败/异常）→ status=0 进 /bid/pending 待审核
-            #   - AI 返回空 = 确认没有 → 照常放行；分类值须命中字典清单才覆盖规则结果
+            #
+            # v2（2026-12-01）：放宽 status=0 条件，避免非关键缺失误进待审核。
+            #   status=0 只在「结果公告且 winner_unit/win_amount 规则+AI 都抓不到」时触发。
+            #   tenderee/行业/分类 等非核心字段 AI 失败时直接放行，不阻塞入库。
+            #
+            #   - 总开关关闭 → 不调 AI
+            #   - AI 失败/异常 → 只有当 miss 里含 winner_unit/win_amount（结果公告核心字段）时才进 status=0
             try:
                 from app.services.ai_extract import missing_fields, ai_extract_missing
                 from app.services import ai_setting_service as ai_svc
                 miss = missing_fields(mapped)
                 if miss and not bool(ai_svc.get("param.ai_extract_enabled", True)):
-                    mapped["status"] = 0
-                    stats["pending"] += 1
-                    logger.info("[crawl] 提取不完整且 AI 开关关闭→转人工 title=%s 缺=%s",
-                                str(mapped.get("title"))[:40], miss)
+                    # AI 开关关闭 + 缺结果类核心字段 → 进待审核
+                    if any(f in miss for f in ("winner_unit", "win_amount")):
+                        mapped["status"] = 0
+                        stats["pending"] += 1
+                        logger.info("[crawl] 结果公告缺关键字段且 AI 开关关闭→待审核 title=%s",
+                                    str(mapped.get("title"))[:40])
+                    else:
+                        logger.info("[crawl] 非核心字段缺失且 AI 开关关闭→放行 title=%s 缺=%s",
+                                    str(mapped.get("title"))[:40], miss)
                     miss = []
                 if miss:
                     ai_vals, ai_ok = ai_extract_missing(
@@ -909,10 +918,15 @@ def crawl_and_save(code: str, pages: int = 1, max_detail: int = MAX_DETAIL_PER_R
                             "notice_type": list(notice_type_map),
                         })
                     if not ai_ok:
-                        mapped["status"] = 0
-                        stats["pending"] += 1
-                        logger.info("[crawl] AI 提取失败→待审核 title=%s",
-                                    str(mapped.get("title"))[:40])
+                        # AI 失败：只有缺结果类核心字段才进 status=0
+                        if any(f in miss for f in ("winner_unit", "win_amount")):
+                            mapped["status"] = 0
+                            stats["pending"] += 1
+                            logger.info("[crawl] 结果公告 AI 失败→待审核 title=%s",
+                                        str(mapped.get("title"))[:40])
+                        else:
+                            logger.info("[crawl] 非核心字段 AI 失败→放行 title=%s 缺=%s",
+                                        str(mapped.get("title"))[:40], miss)
                     else:
                         mapped["ai_processed"] = 1
                         for f in ("tenderee", "winner_unit", "win_amount"):
@@ -934,11 +948,23 @@ def crawl_and_save(code: str, pages: int = 1, max_detail: int = MAX_DETAIL_PER_R
                         if ai_vals:
                             stats["ai"] += 1
             except Exception:
-                # AI 环节异常同样视为失败 → 待审核人工兜底，不静默放行
-                mapped["status"] = 0
-                stats["pending"] += 1
-                logger.warning("AI 兜底异常→待审核 title=%s",
-                               str(mapped.get("title"))[:40], exc_info=True)
+                # AI 环节异常：同样只在结果公告缺核心字段时进 status=0
+                try:
+                    from app.services.ai_extract import missing_fields as _mf
+                    _miss = _mf(mapped)
+                    if any(f in _miss for f in ("winner_unit", "win_amount")):
+                        mapped["status"] = 0
+                        stats["pending"] += 1
+                        logger.warning("结果公告 AI 异常→待审核 title=%s",
+                                       str(mapped.get("title"))[:40], exc_info=True)
+                    else:
+                        logger.warning("非核心字段 AI 异常→放行 title=%s",
+                                       str(mapped.get("title"))[:40], exc_info=True)
+                except Exception:
+                    mapped["status"] = 0
+                    stats["pending"] += 1
+                    logger.warning("AI 兜底异常→待审核 title=%s",
+                                   str(mapped.get("title"))[:40], exc_info=True)
 
             db.add(BidInfo(**mapped))
             existing[mapped["dedup_key"]] = mapped.get("content_text")
