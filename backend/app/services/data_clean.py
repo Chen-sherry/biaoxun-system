@@ -603,6 +603,10 @@ _TENDEREE_RES = [
 _BUDGET_RES = [
     re.compile(r"(?:预算金额|项目预算|采购预算|预算|总投资|项目金额|投标报价)"
                r"\s*[：:为约]?\s*([\d,]+(?:\.\d+)?)\s*(万元|亿元|元)"),
+    # v5（2026-12-02）：招标控制价/最高投标限价（监理类项目常用）
+    re.compile(r"(?:招标控制价|招标限价|最高投标限价|投标最高限价|控制价|最高限价)"
+               r"\s*(?:[（(][^）)]*[）)])?"
+               r"\s*[：:为约]?\s*([\d,]+(?:\.\d+)?)\s*(万元|亿元|元)?"),
 ]
 _BUDGET_NEG = ("中标", "成交", "结算", "决算",
                "代理", "服务费", "起拍", "保证金", "收费")  # 这些词出现在标签前则不是预算
@@ -689,8 +693,8 @@ _NON_RESULT_TITLE_RE = re.compile(
     r"招标公告|采购公告|询价|竞争性磋商|竞争性谈判|更正|澄清|答疑|终止|"
     r"流标|废标|采购意向|资格预审|邀请招标|单一来源")
 _RESULT_BODY_RE = re.compile(
-    r"(中标|成交)(人|供应商|单位|结果)[：:]|中标结果|成交结果|"
-    r"中标候选人|成交候选人|竞得人[：:]|受让单位|受让人[：:]")
+    r"(中标|成交)(人|供应商|单位)[：:]|中标候选人(?!公告|查询|截图|及)|成交候选人(?!公告|查询|截图)|"
+    r"竞得人[：:]|受让单位[：:]|受让人[：:]")
 
 
 def is_result_notice(title: str, text: str = "") -> bool:
@@ -736,6 +740,9 @@ _TABLE_KEY_MAP: Dict[str, str] = {
     # 预算/金额
     "预算金额": "budget", "项目预算": "budget", "采购预算": "budget",
     "总投资": "budget", "项目金额": "budget", "最高限价": "budget",
+    # v5（2026-12-02）：招标控制价/最高投标限价 类标签
+    "招标控制价": "budget", "招标限价": "budget", "最高投标限价": "budget",
+    "投标最高限价": "budget", "控制价": "budget",
     # 中标人（两列表格 key 形式）
     "中标人": "winner_unit", "中标单位": "winner_unit", "中标供应商": "winner_unit",
     "成交人": "winner_unit", "成交单位": "winner_unit", "成交供应商": "winner_unit",
@@ -756,6 +763,10 @@ _TABLE_HEADER_MAP: Dict[str, str] = {
     # gdgpo（广东）结果公告固定三列表头：供应商名称 | 供应商地址 | 中标（成交）金额
     # 注：「中标（成交）金额」经 _strip_prefix_keys 去括号后 = 中标金额，已命中
     "供应商名称": "winner_unit", "中标单位名称": "winner_unit",
+    # v5（2026-12-02）：候选人公示表头「排序 | 中标候选人 | 项目经理 | 中标价（万元）」
+    "中标候选人": "winner_unit", "成交候选人": "winner_unit",
+    "候选人名称": "winner_unit", "中标候选人名称": "winner_unit",
+    "第一中标候选人": "winner_unit", "第一成交候选人": "winner_unit",
     "中标价": "win_amount", "中标金额": "win_amount", "中标价(元)": "win_amount",
     "成交价": "win_amount", "成交价(元)": "win_amount",
     "成交金额": "win_amount", "成交总价": "win_amount",
@@ -875,6 +886,8 @@ def _extract_from_header_table(grid: list[list[str]]) -> Dict[str, Any]:
         col_map: Dict[int, str] = {}
         # 表头单位记录：有些表头是"成交价（万元）"但数据单元格值是"2098.512"（无单位）
         header_units: Dict[int, str] = {}
+        # v5（2026-12-02）：费率表头标记 —— 如"中标金额（元/%）" / "中标价(%)" —— 跳过
+        header_is_rate: Dict[int, bool] = {}
         for i, h in enumerate(header):
             h_clean = _strip_prefix_keys(h)
             if h_clean in _TABLE_HEADER_MAP:
@@ -885,6 +898,8 @@ def _extract_from_header_table(grid: list[list[str]]) -> Dict[str, Any]:
             if ("成交价" in h or "中标价" in h or "中标金额" in h
                     or "成交金额" in h or "出让价" in h or "竞得价" in h
                     or "报价" in h):
+                if re.search(r"[/%]", h):
+                    header_is_rate[i] = True
                 m = re.search(r"[（(]\s*(亿元|万元|元)\s*[）)]", h)
                 if m:
                     header_units[i] = m.group(1)
@@ -911,6 +926,9 @@ def _extract_from_header_table(grid: list[list[str]]) -> Dict[str, Any]:
                 if i >= len(row_clean) or not row_clean[i]:
                     continue
                 if f == "win_amount":
+                    # v5（2026-12-02）：费率表头（含 / 或 %）直接跳过
+                    if header_is_rate.get(i):
+                        continue
                     mm = re.match(r"\s*([\d,]+\.?\d*)\s*(亿元|万元|元)?", row_clean[i])
                     if not mm:
                         continue
@@ -919,6 +937,9 @@ def _extract_from_header_table(grid: list[list[str]]) -> Dict[str, Any]:
                     except ValueError:
                         continue
                     _u = mm.group(2) or header_units.get(i) or "元"
+                    # v5：极小值（< 5）且无万元/亿元单位 → 大概率是费率/比值，跳过
+                    if v < 5 and _u not in ("万元", "亿元"):
+                        continue
                     if _u == "亿元":
                         v *= 1e8
                     elif _u in ("万元", "万"):
