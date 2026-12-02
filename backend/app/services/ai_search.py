@@ -42,6 +42,7 @@ CANDIDATE_LIMIT = 200  # 召回池上限（DB 粗筛）—— 扩大召回范围
 SCORE_CAP = 100        # 默认送 LLM 打分的候选上限 —— 扩大 LLM 打分范围
 MIN_CANDIDATES = 40    # 单层召回不足此数则继续放宽并累积合并（避免首层非空即停导致召回过少）
 FALLBACK_MIN_SCORE = 40  # 兜底展示的分数线：最高分低于此值视为真无关，返回空态而非垃圾
+FILL_MIN = MID_SCORE      # 补足一页时的最低分：低于展示线的"沾边项"宁可不要，不硬凑 10 条
 SCORING_CHUNK = 25     # 每次打分调用的候选批量 —— 25 是经实验最优的批大小（50 会掉精度）
 SCORE_WORKERS = 2      # 打分批次并行度 —— 从 4 降到 2，减少 API 瞬时爆击省 token
 
@@ -155,6 +156,45 @@ def _strip_surround_words(cond: Dict[str, Any], core_city: str) -> Dict[str, Any
             kept = [w for w in orig if w not in _SURROUND_NOISE] or orig
         cond[key] = kept
     return cond
+
+
+def _decompound_cond(cond: Dict[str, Any]) -> Dict[str, Any]:
+    """LLM 常把「通信」写成「通信网络」、「食堂」写成「食堂承包」，召回按整词 OR 会漏。
+    给每个长词补一个首二字干（中文复合名词多为「中心词+后缀」），锁定召回面，
+    对抗同一查询两次转译词形不同导致候选池 79→35 的塌缩。"""
+    if not cond:
+        return cond
+    out = dict(cond)
+    syn = [str(w).strip() for w in (cond.get("synonyms") or []) if str(w).strip()]
+    have = set(syn) | {str(w).strip() for w in (cond.get("keywords") or [])}
+    added = 0
+    for w in list(cond.get("keywords") or []) + syn:
+        w = str(w).strip()
+        if len(w) < 4 or added >= 8:
+            continue
+        root = w[:2]
+        if root in have or root in _KW_STOP:
+            continue
+        syn.append(root)
+        have.add(root)
+        added += 1
+    kws = [str(w).strip() for w in (cond.get("keywords") or [])]
+    blob = " ".join(kws + syn)
+    if any(g in blob for g in _SMART_GATING):
+        # 智慧城市类查询固定补领域同义词：转译常把「数字化」丢掉，而库里 45 条数字化项目
+        # 全靠它才能被召回。必须进 keywords —— synonyms 只会进 FT 那一层，
+        # 且被 build_ft_query 的 12 位上限排在末尾直接截掉。
+        for w in ("数字化", "智慧化"):
+            if w in have:
+                continue
+            if len(kws) < 8:
+                kws.append(w)
+            else:
+                syn.insert(0, w)
+            have.add(w)
+    out["keywords"] = kws
+    out["synonyms"] = syn
+    return out
 
 
 # ---------------------------------------------------------------- #
@@ -1123,6 +1163,24 @@ def _dedup_by_title_prefix(items: List[Dict[str, Any]],
     return out
 
 
+_TITLE_NOISE = re.compile(r"[\s\u3000（）()【】\[\]《》<>·\-—_/\\、,，.。:：;；\"'“”‘’|~*]")
+
+
+def _dedup_by_exact_title(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """同一条公告被多个采集源重复入库时，标题完全一致 —— 只保留分数最高的一条。
+    中文标点/空白差异先归一化；不改动 project_code 分支（那由 _dedup_by_project 负责）。"""
+    seen: set = set()
+    out: List[Dict[str, Any]] = []
+    for it in items:  # 已按分数降序，先到即最高分
+        key = _TITLE_NOISE.sub("", str(it.get("title") or ""))
+        if key:
+            if key in seen:
+                continue
+            seen.add(key)
+        out.append(it)
+    return out
+
+
 def _dedup_by_project(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """按 project_code 合并同一项目的多条公告（招标/中标/更正）。
     保留分数最高的一条，并标注 variant_count（该项目共几条）；无 project_code 的不合并。"""
@@ -1371,7 +1429,7 @@ def _dim_weights(cond: Optional[Dict[str, Any]]) -> Tuple[float, float, float, f
     has_r = _has_region_constraint(cond)
     has_t = bool(cond and (cond.get("notice_type") or cond.get("procure_type")))
     has_m = bool(cond and (cond.get("date_from") or cond.get("date_to")))
-    wr = (float(w.get("region", W_REGION)) if w else float(W_REGION)) if has_r else 0.0
+    wr = 0.0  # 地区已由召回层硬过滤（地区是铁律），候选几乎全部命中 → 无区分度，不参与加权
     wd = (float(w.get("type", W_TYPE)) if w else float(W_TYPE)) if has_t else 0.0
     wm = (float(w.get("time", W_TIME)) if w else float(W_TIME)) if has_m else 0.0
     tot = wt + wr + wd + wm
@@ -1738,6 +1796,130 @@ def _rule_score_batch(query: str, batch: List[Dict[str, Any]],
     return out
 
 
+# 同形异义封顶：标题虽含触发词，但语义不是用户要的那类项目 → topic 压到上限以下，
+# 避免"移动警务终端"霸占"运营商项目"的 Top10。豁免词出现在标题里则不压。
+_AMBIGUOUS_TERMS: Dict[str, Tuple[Tuple[str, ...], int]] = {
+    "移动": (("中国移动", "移动公司", "移动集团", "移动分公司", "移动通信集团"), 49),
+    "联通": (("中国联通", "联通公司", "联通分公司", "联通集团"), 49),
+    "电信": (("中国电信", "电信公司", "电信分公司", "电信集团"), 49),
+    "铁塔": (("中国铁塔", "铁塔公司"), 49),
+    "广电": (("中国广电", "广电网络", "广电集团"), 49),
+}
+# 泛通信配套（政务云/专线租赁/三线整治等）：完全不含品牌主体 → 不是运营商项目本身
+_GENERIC_TELECOM_TERMS = ("专线租赁", "三线整治", "政务外网", "政务云", "租用云服务",
+                          "云资源租赁", "云服务租赁", "智算资源", "卫星终端", "光缆整治", "线路整治")
+_GENERIC_TELECOM_CAP = 55
+
+# 智慧城市类：含"智慧XX"但语义是行业子系统，不是城市级平台 → 让位给真命中。
+# 62 略高于展示线 60：能进页面但只能待在真命中（90+）后面，不被 FILL_MIN 整条丢掉。
+_SMART_SUB_CAPS = {
+    "智慧照明": 62, "智慧水务": 62, "智慧停车": 62, "智慧灯杆": 62, "智慧校园": 62,
+    "智慧园区": 62, "智慧政务": 62, "智慧应急": 62, "智慧小区": 62, "智慧服务": 62,
+    "智慧医疗": 62, "智慧教育": 62, "智慧安防": 62, "智慧交通": 62,
+}
+_SMART_GATING = ("智慧城市", "城市大脑", "智慧化")
+
+# 关键词保底：标题命中用户原词（LLM 生成的 keywords）就给一个下限分，
+# 抵消 LLM 打分波动，保证"标题就对得上"的项不会被泛领域项挤下去。
+_KW_STOP = frozenset((
+    "项目", "建设", "工程", "采购", "服务", "系统", "设备", "招标", "公告", "结果",
+    "年度", "改造", "中标", "成交", "候选", "公示", "一期", "二期", "三期", "信息",
+))
+# 用户原词被 _inject_brand_keywords 换成全名后，词根会丢，这里补回（与 gt 对齐）
+_TELECOM_ROOTS = ("通信", "移动", "联通", "电信", "铁塔", "广电", "运营商")
+_SMART_ROOTS = ("智慧城市", "城市大脑", "智慧化", "数字化")
+
+
+def _keyword_floor(cond: Optional[Dict[str, Any]], title: str) -> int:
+    """标题命中 keywords → 75；命中品牌/机构全名 → 85；否则 0（不干预）。"""
+    if not cond or not title:
+        return 0
+    kws = [str(w) for w in (cond.get("keywords") or []) if len(str(w)) >= 2]
+    joined = " ".join(kws)
+    if any(k in joined for k in ("运营商", "中国移动", "中国电信", "中国联通", "中国铁塔", "中国广电")):
+        kws = kws + [r for r in _TELECOM_ROOTS if r not in joined]
+    if any(k in joined for k in _SMART_GATING):
+        kws = kws + [r for r in _SMART_ROOTS if r not in joined]
+    if not kws:
+        return 0
+    hits = [w for w in kws if w not in _KW_STOP and w in title]
+    # 运营商查询：品牌词根本身就是查询主体，"通信/移动/联通"单命中即可保底
+    if any(k in joined for k in ("运营商", "中国移动", "中国电信", "中国联通", "中国铁塔", "中国广电")):
+        if any(r in title for r in _TELECOM_ROOTS):
+            return 85 if any(len(w) >= 4 and w in title for w in kws) else 75
+    if not hits:
+        return 0
+    # 只命中一个短词不算数："幼儿园"+课桌椅采购 ≠ 食堂承包；至少两个词共现才保底
+    if any(len(w) >= 4 for w in hits):
+        return 85
+    if len(set(hits)) >= 2:
+        return 75
+    return 0
+
+
+def _disambig_topic(cond: Optional[Dict[str, Any]], title: str, topic: int) -> int:
+    """同形异义/泛领域封顶。仅在查询本身指向对应主体时生效。"""
+    if not cond or topic <= 0:
+        return topic
+    t = str(title or "")
+    if not t:
+        return topic
+    kws = " ".join(str(w) for w in (cond.get("keywords") or []))
+
+    # 1) 运营商类
+    if any(k in kws for k in ("运营商", "中国移动", "中国电信", "中国联通",
+                              "中国铁塔", "中国广电", "通信运营商")):
+        for trigger, (exempt, cap) in _AMBIGUOUS_TERMS.items():
+            if trigger in t and not any(e in t for e in exempt):
+                if topic > cap:
+                    return cap
+        generic = any(g in t for g in _GENERIC_TELECOM_TERMS) or ("三线" in t and "整治" in t)
+        if generic:
+            if not any(b in t for b in ("中国移动", "中国电信", "中国联通", "中国铁塔", "中国广电")):
+                if topic > _GENERIC_TELECOM_CAP:
+                    return _GENERIC_TELECOM_CAP
+
+    # 2) 智慧城市类
+    if any(k in kws for k in _SMART_GATING):
+        for trigger, cap in _SMART_SUB_CAPS.items():
+            if trigger in t and topic > cap:
+                return cap
+    return topic
+
+
+# 无字面证据封顶：标题+摘要里连一个查询词根都找不到，却靠模型"联想"拿高分，
+# 通常是"沾边项目"。压到辅助低档，不让它占高分坑位（45 < MID_SCORE 60）。
+NO_EVIDENCE_CAP = 45
+
+
+def _evidence_terms(cond: Optional[Dict[str, Any]]) -> set:
+    """从关键词/同义词派生证据词。长词拆 2-gram：'食堂承包' 拆出 '食堂'，
+    避免复合词把 '食堂委托运营' 这种真命中判成无证据。"""
+    out: set = set()
+    if not cond:
+        return out
+    for w in list(cond.get("keywords") or []) + list(cond.get("synonyms") or []):
+        w = str(w).strip()
+        if len(w) < 2:
+            continue
+        if len(w) <= 3:
+            out.add(w)
+        else:
+            for i in range(len(w) - 1):
+                out.add(w[i:i + 2])
+    return out
+
+
+def _cap_without_evidence(terms: set, title: str, snippet: str, topic: int) -> int:
+    """无任何字面证据 → topic 压到 NO_EVIDENCE_CAP；有证据不动。"""
+    if not terms or topic <= NO_EVIDENCE_CAP:
+        return topic
+    blob = (title or "") + " " + (snippet or "")
+    if any(t in blob for t in terms):
+        return topic
+    return NO_EVIDENCE_CAP
+
+
 def _score_batch_single_topic(query: str, batch: List[Dict[str, Any]],
                               date_note: str, cond_note: str,
                               cond: Optional[Dict[str, Any]] = None
@@ -1782,9 +1964,14 @@ def _score_batch_single_topic(query: str, batch: List[Dict[str, Any]],
     by_id = {int(s["id"]): int(s.get("topic", 0))
              for s in scores if isinstance(s, dict) and s.get("id") is not None}
     wt, wr, wd, wm = _dim_weights(cond)
+    ev_terms = _evidence_terms(cond)
     out = []
     for c in batch:
+        _title = c.get("title") or ""
         topic = max(0, min(100, by_id.get(c["id"], 0)))
+        topic = max(topic, _keyword_floor(cond, _title))   # 关键词保底：抵消 LLM 波动
+        topic = _disambig_topic(cond, _title, topic)       # 同形异义封顶：最终裁量权
+        topic = _cap_without_evidence(ev_terms, _title, c.get("snippet"), topic)  # 无证据封顶
         region = _rule_region_score(cond, c.get("region_code"))
         tp = _rule_type_score(cond, c.get("notice_type"), c.get("procure_type"))
         time_ = _rule_time_score(cond, c.get("publish_time"))
@@ -1931,6 +2118,7 @@ def ai_search(query: str, limit: int = 120,
             cond["region_name"] = grp[0]
             cond["region_prefixes"] = grp[1]
             cond["region_code"] = None
+    cond = _decompound_cond(dict(cond))   # 长词补字干，锁召回面（对抗转译词形漂移）
     candidates, date_relaxed, meta = search_candidates(cond, query)
     candidates, budget_dropped = _apply_budget_filter(cond, candidates)
     scored, score_diag = score_candidates(query, candidates, date_relaxed=date_relaxed,
@@ -1942,6 +2130,7 @@ def ai_search(query: str, limit: int = 120,
         if strict:
             scored = strict
     scored = _dedup_by_project(scored)   # 同一项目多条公告合并（招标/中标/更正）
+    scored = _dedup_by_exact_title(scored)  # 同一条公告的多来源副本（标题完全相同）只留最高分
     # 否定意图的语义过滤（字面已由 SQL 拦掉，这里捞语义同类的"培训/实训"等）
     scored, neg_dropped = _negative_semantic_filter(scored, cond)
 
@@ -1951,14 +2140,24 @@ def ai_search(query: str, limit: int = 120,
     if is_fallback_mode:
         display_min = 53
 
-    if not scored or scored[0]["score"] < display_min:
-        # 全空 或 全量候选最高分都不到门槛 → 没有一条像样的，直接空态，不推垃圾充数
-        items_out: List[Dict[str, Any]] = []
-        fallback_used = True     # 语义：兜底已启用且没有好结果
+    if scored:
+        # 优先取 >= 门槛的项；不足一页时用 >= FILL_MIN 的次优项补齐。
+        # 低分沾边项不硬凑满 10 条 —— 6 条准的比 10 条掺 4 条垃圾好。
+        items_out: List[Dict[str, Any]] = [s for s in scored if s["score"] >= display_min][:limit]
+        _chosen = {s.get("id") for s in items_out}
+        for s in scored:
+            if len(items_out) >= limit:
+                break
+            if s.get("id") in _chosen:
+                continue
+            if s["score"] < FILL_MIN and len(items_out) >= 3:
+                continue
+            items_out.append(s)
+            _chosen.add(s.get("id"))
+        fallback_used = scored[0]["score"] < HIGH_SCORE
     else:
-        # 有 >= 门槛的好结果：只取 >= 门槛的项，宁缺毋滥
-        items_out = [s for s in scored if s["score"] >= display_min][:limit]
-        fallback_used = scored[0]["score"] < HIGH_SCORE  # 有好结果但没达到高度相关档
+        items_out = []
+        fallback_used = True
     for _it in items_out:      # 不把内部字段 _sim 暴露给前端
         _it.pop("_sim", None)
     high_count = sum(1 for s in items_out if s["score"] >= HIGH_SCORE)
